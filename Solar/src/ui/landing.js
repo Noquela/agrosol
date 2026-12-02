@@ -1,7 +1,9 @@
 /**
- * Página inicial: a página é um dia de sol.
- * - Cenário WebGL fixo atrás da abertura (amanhecer) e da chamada final (pôr do sol)
+ * Página inicial: a página é um dia de sol sobre uma maquete viva da propriedade.
+ * - Maquete (maquete.js): quadros renderizados no Blender, fixos atrás da abertura (amanhecer),
+ *   da seção 04 (caminho da energia) e da chamada final (pôr do sol e noite); a rolagem troca os quadros
  * - Abertura presa à rolagem: o título sai, a ficha de pré-dimensionamento entra, o sol sobe
+ *   e os módulos do telhado acompanham a estimativa
  * - Projeção de 25 anos: a rolagem avança o tempo sobre a curva de saldo acumulado
  * - Diagnóstico em trilho horizontal, cartões empilhados, etapas do sistema e demais cenas
  * - Navegação: some ao descer, volta ao subir e mostra a posição na página como hora do dia
@@ -17,6 +19,7 @@ import {
   clamp,
   easeInOut,
   easeOut,
+  finePointer,
   initReveal,
   initScenes,
   initSplitHeadings,
@@ -28,7 +31,6 @@ import {
   setSmoothScroll,
   span,
   splitLines,
-  tween,
 } from './motion.js';
 
 const $ = (id) => document.getElementById(id);
@@ -73,75 +75,136 @@ const campinas = LOCATIONS.find((l) => l.id === 'sp-campinas') || { lat: -22.905
 const sunToday = sunTimes(new Date(), campinas.lat, campinas.lon, -3);
 
 /* ------------------------------------------------------------------ */
-/* Cenário do dia                                                      */
+/* Maquete: quadros renderizados, fixos atrás da abertura, da seção 04 e do fim */
 /* ------------------------------------------------------------------ */
-const sky = {
+/**
+ * Cada trecho da página que mostra a maquete (abertura, seção 04, chamada final) informa
+ * quanto dele está na tela (`vis`) e quais parâmetros quer para a cena. Vale o mais visível.
+ * A imagem se encaixa num retângulo da tela (`viewRect`), que é a "janela" de cada trecho.
+ * Os quadros foram renderizados no Blender; `maquete.js` troca de quadro conforme a rolagem.
+ */
+const world = {
+  el: null,
+  sunEl: null,
   ctrl: null,
-  canvas: null,
-  intro: 0, // 0 = antes da primeira luz, 1 = abertura concluída
-  heroP: 0, // progresso da rolagem na abertura
-  ctaP: 0, // progresso da rolagem na chamada final
-  heroOn: true,
-  ctaOn: false,
-  running: false,
+  modules: 32,
+  scenes: {
+    hero: { vis: 0, params: null, frame: null },
+    system: { vis: 0, params: null, frame: null },
+    cta: { vis: 0, params: null, frame: null },
+  },
+  current: null,
+  palKey: '',
 };
 
-function applySky() {
-  const { ctrl, canvas } = sky;
-  if (!canvas) return;
-  const on = isHome() && (sky.heroOn || sky.ctaOn);
-  canvas.classList.toggle('is-off', !on);
+const visibleHeight = (rect, vh) => Math.max(0, Math.min(vh, rect.bottom) - Math.max(0, rect.top));
+
+const rectOf = (el) => {
+  const r = el.getBoundingClientRect();
+  return { x: r.left, y: r.top, width: r.width, height: r.height };
+};
+
+const lerpRect = (a, b, t) => ({
+  x: lerp(a.x, b.x, t),
+  y: lerp(a.y, b.y, t),
+  width: lerp(a.width, b.width, t),
+  height: lerp(a.height, b.height, t),
+});
+
+function applyWorld() {
+  const { el, ctrl } = world;
+  if (!el) return;
+  let best = null;
+  if (isHome()) {
+    for (const scene of Object.values(world.scenes)) {
+      if (scene.vis > 0 && scene.params && (!best || scene.vis > best.vis)) best = scene;
+    }
+  }
+  if (world.current && world.current !== best) world.current.leave?.();
+  world.current = best;
+  el.classList.toggle('is-off', !best);
   if (!ctrl) return;
-
-  if (on !== sky.running) {
-    sky.running = on;
-    if (on) ctrl.start();
-    else ctrl.stop();
-  }
-  if (!on) return;
-
-  if (sky.ctaOn && !sky.heroOn) {
-    // Fim do dia: da hora dourada ao crepúsculo
-    const q = sky.ctaP;
-    ctrl.set({ day: lerp(0.69, 0.84, q), sunX: 0.71, vanishX: 0.71, sunY: null, horizon: 0.58, camera: 0.2 + q * 0.4, glint: 0.5 });
-  } else {
-    // Começo do dia: a abertura traz a primeira luz, a rolagem faz o sol subir
-    const p = sky.heroP;
-    ctrl.set({
-      day: lerp(0.165, 0.222, sky.intro) + p * 0.078,
-      sunX: 0.71,
-      vanishX: 0.71,
-      sunY: null,
-      horizon: 0.6,
-      camera: easeInOut(p) * 0.8,
-      glint: 0.45,
-    });
-  }
-}
-
-async function initSky(canvas) {
-  if (!canvas) return;
-  sky.canvas = canvas;
-  let mod = null;
-  try {
-    mod = await import('./landscape.js');
-  } catch {
-    mod = null;
-  }
-  const ctrl = mod?.createLandscape?.(canvas, { maxDpr: 1.5 }) ?? null;
-  if (!ctrl) {
-    canvas.classList.add('is-fallback');
-    applySky();
+  if (!best) {
+    ctrl.set({ active: false });
     return;
   }
-  sky.ctrl = ctrl;
-  sky.running = false;
-  applySky();
+  ctrl.set({ active: true, modules: world.modules, ...best.params() });
+}
+
+/** Posiciona uma etiqueta (dentro de `parent`) sobre um ponto da maquete. */
+function placeTag(tag, parent, anchor, show) {
+  if (!tag || !parent) return;
+  const on = Boolean(show && anchor && anchor.visible);
+  tag.classList.toggle('is-on', on);
+  if (!on) return;
+  const r = parent.getBoundingClientRect();
+  tag.style.setProperty('--tx', `${(anchor.x - r.left).toFixed(1)}px`);
+  tag.style.setProperty('--ty', `${(anchor.y - r.top).toFixed(1)}px`);
+}
+
+/** Depois de cada quadro da cena: céu, tinta do texto, sol e etiquetas acompanham a hora. */
+function syncWorldFrame() {
+  const { ctrl, el, sunEl } = world;
+  if (!ctrl || !el) return;
+
+  const pal = ctrl.palette();
+  const key = `${pal.top}|${pal.bottom}|${pal.ink}|${pal.ink2}|${pal.night}`;
+  if (key !== world.palKey) {
+    world.palKey = key;
+    root.style.setProperty('--sky-a', pal.top);
+    root.style.setProperty('--sky-b', pal.bottom);
+    root.style.setProperty('--world-ink', pal.ink);
+    root.style.setProperty('--world-ink-2', pal.ink2 || pal.ink);
+    root.classList.toggle('world-night', Boolean(pal.night));
+    $('sec-cta')?.classList.toggle('on-dark', Boolean(pal.night));
+  }
+
+  const sun = ctrl.anchor('sun');
+  const sunOn = Boolean(sun && sun.visible);
+  el.classList.toggle('has-sun', sunOn);
+  if (sunOn && sunEl) {
+    sunEl.style.setProperty('--sun-x', `${sun.x.toFixed(1)}px`);
+    sunEl.style.setProperty('--sun-y', `${sun.y.toFixed(1)}px`);
+  }
+
+  world.current?.frame?.(ctrl);
+}
+
+async function initWorld() {
+  world.el = $('world');
+  world.sunEl = $('world-sun');
+  const canvas = $('scene');
+  if (!world.el || !canvas) return;
+  applyWorld();
+
+  let ctrl = null;
+  try {
+    const mod = await import('./maquete.js');
+    ctrl = await mod.createMaquete(canvas, { reducedMotion: prefersReducedMotion() });
+    world.stepKeys = mod.STEP_KEYS;
+  } catch {
+    ctrl = null;
+  }
+  if (!ctrl) {
+    // Sem as imagens da maquete: fica o céu em CSS e, na seção 04, a ilustração em SVG
+    root.classList.remove('has-3d');
+    world.el.classList.add('is-fallback');
+    requestSceneUpdate();
+    return;
+  }
+
+  world.ctrl = ctrl;
+  window.__agrosolScene = ctrl; // para inspeção e testes
+  root.classList.add('has-3d');
+  ctrl.onFrame(syncWorldFrame);
+  applyWorld();
+  ctrl.start();
+  requestSceneUpdate();
 
   window.addEventListener(
     'pointermove',
     (e) => {
-      if (e.pointerType !== 'mouse' || !sky.running) return;
+      if (e.pointerType !== 'mouse' || !world.current) return;
       ctrl.set({
         pointerX: (e.clientX / window.innerWidth) * 2 - 1,
         pointerY: (e.clientY / window.innerHeight) * 2 - 1,
@@ -149,6 +212,10 @@ async function initSky(canvas) {
     },
     { passive: true }
   );
+  window.addEventListener('resize', () => {
+    ctrl.resize();
+    applyWorld();
+  });
 }
 
 /* ------------------------------------------------------------------ */
@@ -157,30 +224,20 @@ async function initSky(canvas) {
 const heroPinnedMq = window.matchMedia('(min-width: 1000px) and (min-height: 640px)');
 const heroPinned = () => motionOk() && heroPinnedMq.matches;
 
-/** Cortina de abertura: a linha do horizonte se desenha e a tela se abre sobre o cenário. */
+/** A assinatura se monta sobre a folha verde; a folha sobe e o sol nasce sobre a maquete. */
 function runIntro() {
   const intro = $('intro');
   const title = document.querySelector('.hero-title');
   const fonts = document.fonts?.ready ?? Promise.resolve();
   const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-  const reveal = (skyMs) => {
+  const reveal = () => {
     if (title && !title.classList.contains('is-split')) splitLines(title);
     // Um quadro de respiro para o navegador registrar o estado inicial antes da transição
     requestAnimationFrame(() =>
       requestAnimationFrame(() => {
         root.classList.add('hero-in');
         title?.classList.add('is-in');
-        tween({
-          from: sky.intro,
-          to: 1,
-          duration: skyMs,
-          ease: easeOut,
-          onUpdate: (v) => {
-            sky.intro = v;
-            applySky();
-          },
-        });
         // Depois da entrada, o título passa a obedecer à rolagem (sem transição)
         setTimeout(() => {
           root.classList.add('hero-live');
@@ -193,16 +250,16 @@ function runIntro() {
   const fontsOrTimeout = Promise.race([fonts, wait(1600)]);
 
   if (!intro) {
-    fontsOrTimeout.then(() => reveal(1800));
+    fontsOrTimeout.then(() => reveal());
     return;
   }
 
-  // A linha e a marca levam cerca de 1 s para se desenhar (CSS); só então a tela se abre
+  // A assinatura leva cerca de 1,5 s para se montar (CSS); só então a folha sobe
   const elapsed = performance.now();
-  Promise.all([fontsOrTimeout, wait(Math.max(0, 1150 - elapsed))]).then(() => {
+  Promise.all([fontsOrTimeout, wait(Math.max(0, 1650 - elapsed))]).then(() => {
     intro.classList.add('is-open');
     root.classList.remove('has-intro');
-    reveal(2800);
+    reveal();
     try {
       sessionStorage.setItem('agrosol_intro', '1');
     } catch {
@@ -212,12 +269,18 @@ function runIntro() {
   });
 }
 
+const hero = { t: 0, rect: null, tagOn: false };
+/** Rolagem da abertura → posição na sequência de quadros (0 amanhecer, 0.6 vista geral, 1 telhado). */
+const heroFrames = (p) => (p < 0.34 ? (p / 0.34) * 0.6 : lerp(0.6, 1, easeInOut(span(p, 0.34, 0.74))));
+
 function initHero() {
-  const hero = $('sec-hero');
+  const section = $('sec-hero');
   const stage = $('hero-stage');
-  const pin = hero?.querySelector('.hero-pin');
-  const title = hero?.querySelector('.hero-title');
-  if (!hero || !stage || !pin) return;
+  const pin = section?.querySelector('.hero-pin');
+  const title = section?.querySelector('.hero-title');
+  const windowA = $('hero-window');
+  const windowB = $('hero-view');
+  if (!section || !stage || !pin || !windowA || !windowB) return;
 
   const clearScrub = () => {
     ['--b1', '--b2', '--b2o'].forEach((v) => stage.style.removeProperty(v));
@@ -227,30 +290,44 @@ function initHero() {
     });
   };
 
+  // A rolagem leva do amanhecer ao meio da manhã, com a câmera chegando ao telhado
+  world.scenes.hero.params = () => ({ seq: 'h', t: hero.t, night: false, viewRect: hero.rect });
+  world.scenes.hero.frame = (ctrl) => placeTag($('hero-tag'), windowB, ctrl.anchor('roof'), hero.tagOn);
+  world.scenes.hero.leave = () => $('hero-tag')?.classList.remove('is-on');
+
   addScene(pin, (m) => {
-    sky.heroOn = m.rect.bottom > 0;
+    world.scenes.hero.vis = visibleHeight(m.rect, m.vh);
 
     if (!heroPinned()) {
-      // Em fluxo (celular ou "reduzir movimento"): o sol sobe enquanto a abertura passa
-      sky.heroP = motionOk() ? clamp(-m.rect.top / Math.max(m.vh * 0.9, m.rect.height - m.vh)) : 0.45;
+      // Em fluxo (celular ou "reduzir movimento"): a maquete acompanha a janela que estiver mais à vista
+      const a = windowA.getBoundingClientRect();
+      const b = windowB.getBoundingClientRect();
+      const useB = visibleHeight(b, m.vh) > visibleHeight(a, m.vh);
+      const flow = motionOk() ? clamp(-m.rect.top / Math.max(m.vh * 0.9, m.rect.height - m.vh)) : 0.5;
+      hero.rect = rectOf(useB ? windowB : windowA);
+      hero.t = useB ? 1 : motionOk() ? clamp(flow * 1.5) * 0.6 : 0.6;
+      hero.tagOn = useB;
       clearScrub();
-      applySky();
+      applyWorld();
       return;
     }
 
     const p = m.track;
-    sky.heroP = p;
-    applySky();
+    hero.t = heroFrames(p);
 
-    // Batida 1 → 2: o título sai por cima, a ficha sobe e assenta
-    const b1 = span(p, 0.05, 0.37);
+    // Batida 1 → 2: o título sai por cima, a maquete desliza para a esquerda e a ficha sobe
+    const b1 = span(p, 0.05, 0.34);
     const b2raw = span(p, 0.3, 0.66);
     stage.style.setProperty('--b1', b1.toFixed(4));
     stage.style.setProperty('--b2', easeOut(b2raw).toFixed(4));
-    stage.style.setProperty('--b2o', span(p, 0.38, 0.58).toFixed(4));
+    stage.style.setProperty('--b2o', span(p, 0.4, 0.6).toFixed(4));
     stage.classList.toggle('is-b1-off', b1 >= 1);
     stage.classList.toggle('is-b2', b2raw > 0);
     stage.classList.toggle('is-b2-live', b2raw > 0.72);
+
+    hero.rect = lerpRect(rectOf(windowA), rectOf(windowB), easeInOut(span(p, 0.24, 0.62)));
+    hero.tagOn = p > 0.72;
+    applyWorld();
 
     if (root.classList.contains('hero-live') && title) {
       title.querySelectorAll('.line-in').forEach((line, i) => {
@@ -286,13 +363,25 @@ function initHero() {
   }
 }
 
+/* ------------------------------------------------------------------ */
+/* Chamada final: do entardecer à noite                                */
+/* ------------------------------------------------------------------ */
+const ctaState = { p: 0 };
+const ctaPinnedMq = window.matchMedia('(min-width: 1000px)');
+
 function initCta() {
   const cta = $('sec-cta');
-  if (!cta) return;
+  const win = $('cta-window');
+  if (!cta || !win) return;
+
+  world.scenes.cta.params = () => ({ seq: 'c', t: ctaState.p, night: false, viewRect: rectOf(win) });
+
   addScene(cta, (m) => {
-    sky.ctaOn = m.rect.top < m.vh && m.rect.bottom > 0;
-    sky.ctaP = motionOk() ? easeInOut(m.enter) : 0.6;
-    applySky();
+    world.scenes.cta.vis = visibleHeight(m.rect, m.vh);
+    if (!motionOk()) ctaState.p = 0.3;
+    else if (ctaPinnedMq.matches) ctaState.p = span(m.track, 0.04, 0.92);
+    else ctaState.p = clamp((m.vh - m.rect.top) / (m.rect.height + m.vh * 0.4));
+    applyWorld();
   });
 }
 
@@ -530,6 +619,8 @@ function initDiagnostic() {
       const r = board.getBoundingClientRect();
       const local = horizontal ? span(m.vw - r.left, m.vw * 0.1, m.vw * 0.72) : span(m.vh - r.top, m.vh * 0.08, m.vh * 0.7);
       const dist = horizontal ? Math.abs(r.left + r.width / 2 - m.vw / 2) : Math.abs(r.top + r.height / 2 - m.vh / 2);
+      if (horizontal) board.style.setProperty('--px', ((r.left + r.width / 2 - m.vw / 2) / m.vw).toFixed(4));
+      else board.style.removeProperty('--px');
       if (dist < bestDist) {
         bestDist = dist;
         best = i;
@@ -604,24 +695,42 @@ function initCompare() {
 }
 
 /* ------------------------------------------------------------------ */
-/* 04 Como funciona: a rolagem percorre o caminho da energia           */
+/* 04 Como funciona: a rolagem percorre o caminho da energia na maquete */
 /* ------------------------------------------------------------------ */
-const system = { keys: [], active: null, key: '', house: null, manualUntil: 0 };
-const systemPinnedMq = window.matchMedia('(min-width: 1100px) and (min-height: 740px)');
-const systemPinned = () => motionOk() && systemPinnedMq.matches;
+const system = { keys: [], steps: [], active: null, night: false, key: '', house: null, pos: 0, tween: 0 };
+const systemPinned = () => motionOk() && root.classList.contains('has-3d');
 
+/** Sem a maquete 3D, a ilustração em SVG recebe o destaque da etapa. */
 function syncHouseHighlight() {
   const house = $('landing-house-root');
-  if (!house) return;
+  if (!house || world.ctrl) return;
   const key = system.active === 'night' ? 'grid' : system.active;
   house.querySelectorAll('[data-component]').forEach((el) => {
     el.classList.toggle('is-active', el.dataset.component === key);
   });
 }
 
-function setSystemStep(key) {
+function syncSystemUi() {
+  const night = system.night || system.active === 'night';
+  document.querySelectorAll('#system-stage .mode-btn').forEach((btn) => {
+    const on = (btn.dataset.mode === 'night') === night;
+    btn.classList.toggle('is-active', on);
+    btn.setAttribute('aria-pressed', String(on));
+  });
+  const i = system.keys.indexOf(system.active);
+  const count = $('system-count');
+  if (count && i >= 0) count.textContent = `${pad2(i + 1)} / ${pad2(system.keys.length)}`;
+  const step = system.steps[i];
+  if (step) {
+    $('system-tag-title').textContent = step.title;
+    $('system-tag-badge').textContent = step.badge;
+  }
+}
+
+function setSystemStep(key, { keepNight = false } = {}) {
   if (!key || system.active === key) return;
   system.active = key;
+  if (!keepNight) system.night = false;
   $('system-steps')
     ?.querySelectorAll('.system-step')
     .forEach((li) => {
@@ -629,9 +738,13 @@ function setSystemStep(key) {
       li.classList.toggle('is-active', on);
       li.querySelector('button')?.setAttribute('aria-expanded', String(on));
     });
-  const mode = key === 'night' ? 'night' : 'day';
-  if (system.house && system.house.getMode() !== mode) system.house.setMode(mode);
+  if (!world.ctrl && system.house) {
+    const mode = key === 'night' ? 'night' : 'day';
+    if (system.house.getMode() !== mode) system.house.setMode(mode);
+  }
+  syncSystemUi();
   syncHouseHighlight();
+  applyWorld();
 }
 
 function renderSystemSteps(calc) {
@@ -658,6 +771,7 @@ function renderSystemSteps(calc) {
   const signature = JSON.stringify(steps);
   if (signature === system.key) return;
   system.key = signature;
+  system.steps = steps;
   system.keys = steps.map((s) => s.key);
 
   list.innerHTML = steps
@@ -679,14 +793,15 @@ function renderSystemSteps(calc) {
 
   const keep = system.keys.includes(system.active) ? system.active : system.keys[0];
   system.active = null;
-  setSystemStep(keep);
+  setSystemStep(keep, { keepNight: true });
 }
 
 function initSystem({ house }) {
   const pin = $('system-pin');
   const list = $('system-steps');
+  const stage = $('system-stage');
   const houseRoot = $('landing-house-root');
-  if (!pin || !list || !houseRoot) return;
+  if (!pin || !list || !stage || !houseRoot) return;
   system.house = house || null;
 
   const stepScrollTop = (i) => {
@@ -695,19 +810,94 @@ function initSystem({ house }) {
     return top + dist * lerp(0.02, 0.98, (i + 0.5) / system.keys.length);
   };
 
+  /** Posição de uma etapa na sequência de quadros da maquete. */
+  const framePos = (key) => Math.max(0, (world.stepKeys || []).indexOf(key));
+
+  /** Leva a câmera até a etapa, passando pelos quadros de voo. */
+  const flyTo = (key) => {
+    cancelAnimationFrame(system.tween);
+    system.tween = 0;
+    const from = system.pos;
+    const to = framePos(key);
+    if (prefersReducedMotion() || from === to) {
+      system.pos = to;
+      applyWorld();
+      return;
+    }
+    const start = performance.now();
+    const ms = 700 + Math.min(1500, Math.abs(to - from) * 480);
+    const step = (now) => {
+      const t = clamp((now - start) / ms);
+      system.pos = lerp(from, to, easeInOut(t));
+      applyWorld();
+      system.tween = t < 1 ? requestAnimationFrame(step) : 0;
+    };
+    system.tween = requestAnimationFrame(step);
+  };
+
+  /** Vai para uma etapa: com a cena presa, é a rolagem que leva até lá. */
+  const goToStep = (key) => {
+    const i = system.keys.indexOf(key);
+    if (i < 0) return;
+    if (systemPinned()) scroller.to(stepScrollTop(i));
+    else {
+      setSystemStep(key);
+      flyTo(key);
+    }
+  };
+
   list.addEventListener('click', (e) => {
     const li = e.target.closest('.system-step');
-    if (!li) return;
-    const i = system.keys.indexOf(li.dataset.step);
-    if (systemPinned() && i >= 0) scroller.to(stepScrollTop(i));
-    else setSystemStep(li.dataset.step);
+    if (li) goToStep(li.dataset.step);
   });
 
-  // Passar o mouse ou tocar num equipamento da ilustração destaca a etapa correspondente
+  $('system-nav')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-dir]');
+    if (!btn) return;
+    const n = system.keys.length;
+    const i = system.keys.indexOf(system.active);
+    goToStep(system.keys[(i + Number(btn.dataset.dir) + n) % n]);
+  });
+
+  // Dia e noite: muda a hora na maquete sem sair do equipamento em foco
+  stage.querySelector('.mode-toggle')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('.mode-btn');
+    if (!btn) return;
+    const night = btn.dataset.mode === 'night';
+    if (!night && system.active === 'night') {
+      goToStep(system.keys[0]);
+      return;
+    }
+    system.night = night;
+    syncSystemUi();
+    applyWorld();
+  });
+
+  /* Maquete: clicar num equipamento leva até a etapa dele */
+  world.scenes.system.params = () => ({ seq: 's', pos: system.pos, night: system.night, viewRect: rectOf(stage) });
+  world.scenes.system.frame = (ctrl) => {
+    const key = system.active === 'night' ? null : system.active;
+    placeTag($('system-tag'), stage, key ? ctrl.anchor(key) : null, Boolean(key));
+  };
+  world.scenes.system.leave = () => $('system-tag')?.classList.remove('is-on');
+
+  const onControls = (e) => Boolean(e.target.closest('.mode-toggle, .system-fallback'));
+  stage.addEventListener('pointermove', (e) => {
+    if (!world.ctrl || e.pointerType !== 'mouse') return;
+    const key = onControls(e) ? null : world.ctrl.pick(e.clientX, e.clientY);
+    stage.classList.toggle('is-over', Boolean(key && key !== system.active));
+  });
+  stage.addEventListener('pointerleave', () => stage.classList.remove('is-over'));
+  stage.addEventListener('click', (e) => {
+    if (!world.ctrl || onControls(e)) return;
+    const key = world.ctrl.pick(e.clientX, e.clientY);
+    if (key && system.keys.includes(key)) goToStep(key);
+  });
+
+  /* Sem a maquete: passar o mouse ou tocar num equipamento da ilustração destaca a etapa */
   const fromHouse = (e) => {
     const comp = e.target.closest?.('[data-component]');
     if (!comp || !system.keys.includes(comp.dataset.component)) return;
-    system.manualUntil = performance.now() + 2600;
     setSystemStep(comp.dataset.component);
   };
   houseRoot.addEventListener('pointerover', (e) => {
@@ -717,19 +907,28 @@ function initSystem({ house }) {
   // A ilustração é redesenhada quando o cálculo muda: reaplica o destaque
   new MutationObserver(syncHouseHighlight).observe(houseRoot, { childList: true });
 
-  if (!motionOk()) return;
   addScene(pin, (m) => {
+    world.scenes.system.vis = visibleHeight(m.rect, m.vh);
+    const steps = list.querySelectorAll('.system-step');
     if (!systemPinned() || !system.keys.length) {
-      list.querySelectorAll('.system-step').forEach((li) => li.style.removeProperty('--sp'));
+      steps.forEach((li) => li.style.removeProperty('--sp'));
+      // Fora da cena presa, a maquete mostra a etapa escolhida
+      if (!system.tween && system.active) system.pos = framePos(system.active);
+      applyWorld();
       return;
     }
     const n = system.keys.length;
     const f = span(m.track, 0.02, 0.98) * n;
     const idx = Math.min(n - 1, Math.floor(f));
-    if (performance.now() > system.manualUntil) setSystemStep(system.keys[idx]);
-    list.querySelectorAll('.system-step').forEach((li, i) => {
+    setSystemStep(system.keys[idx], { keepNight: system.keys[idx] === system.active });
+    // Cada etapa segura o quadro parado e, no fim do trecho, a câmera voa até a próxima
+    const here = framePos(system.keys[idx]);
+    const next = idx < n - 1 ? framePos(system.keys[idx + 1]) : here;
+    system.pos = lerp(here, next, easeInOut(span(f - idx, 0.6, 1)));
+    steps.forEach((li, i) => {
       li.style.setProperty('--sp', (i < idx ? 1 : i === idx ? clamp(f - idx) : 0).toFixed(3));
     });
+    applyWorld();
   });
 }
 
@@ -826,6 +1025,22 @@ function chartArt() {
 function initToolArt() {
   document.querySelectorAll('.tool-art[data-art]').forEach((el) => {
     el.innerHTML = el.dataset.art === 'roof' ? roofArt() : chartArt();
+  });
+
+  // Os blocos se inclinam na direção do ponteiro
+  if (!finePointer() || prefersReducedMotion()) return;
+  document.querySelectorAll('.tool-tile').forEach((tile) => {
+    tile.addEventListener('pointermove', (e) => {
+      const r = tile.getBoundingClientRect();
+      const x = (e.clientX - r.left) / r.width - 0.5;
+      const y = (e.clientY - r.top) / r.height - 0.5;
+      const len = Math.hypot(x, y) || 1;
+      tile.classList.add('is-tilt');
+      tile.style.setProperty('--ax', (-y / len).toFixed(3));
+      tile.style.setProperty('--ay', (x / len).toFixed(3));
+      tile.style.setProperty('--ang', `${(Math.min(1, len * 1.6) * 4.5).toFixed(2)}deg`);
+    });
+    tile.addEventListener('pointerleave', () => tile.style.setProperty('--ang', '0deg'));
   });
 }
 
@@ -1031,13 +1246,36 @@ function initNavChrome({ setNavCurrent }) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Rodapé: o nome sobe conforme o rodapé entra                         */
+/* Rodapé: a assinatura sobe conforme o rodapé entra e o sol se abre    */
 /* ------------------------------------------------------------------ */
 function initFooterWord() {
-  const word = document.querySelector('.footer-word span');
-  if (!word || !motionOk()) return;
-  addScene(word.parentElement, (m) => {
-    word.style.transform = `translate3d(0, ${(lerp(46, 14, easeOut(m.enter * 1.6 > 1 ? 1 : m.enter * 1.6))).toFixed(2)}%, 0)`;
+  const wrap = document.querySelector('.footer-word');
+  const word = wrap?.querySelector('span');
+  if (!wrap || !word) return;
+
+  // Assinatura com o sol no lugar do "o"
+  const tpl = $('tpl-sun');
+  if (tpl) {
+    const sun = tpl.content.firstElementChild.cloneNode(true);
+    sun.style.setProperty('--sun-delay', '0s');
+    word.textContent = '';
+    word.append('AgroS', sun, 'l');
+    if (!prefersReducedMotion()) {
+      const io = new IntersectionObserver(
+        ([entry]) => {
+          if (!entry.isIntersecting) return;
+          sun.classList.add('is-anim');
+          io.disconnect();
+        },
+        { threshold: 0.4 }
+      );
+      io.observe(wrap);
+    }
+  }
+
+  if (!motionOk()) return;
+  addScene(wrap, (m) => {
+    word.style.transform = `translate3d(0, ${lerp(44, 9, easeOut(Math.min(1, m.enter * 1.6))).toFixed(2)}%, 0)`;
   });
 }
 
@@ -1049,6 +1287,14 @@ export function updateLandingCalc(calc, ctx) {
   updateProjection(calc, ctx);
   renderSystemSteps(calc);
   syncHouseHighlight();
+
+  // A maquete recebe a mesma quantidade de módulos da estimativa
+  world.modules = calc.sizing.moduleCount;
+  const tagModules = $('hero-tag-modules');
+  if (tagModules) tagModules.textContent = `${fmtInt(calc.sizing.moduleCount)} módulos`;
+  const tagKwp = $('hero-tag-kwp');
+  if (tagKwp) tagKwp.textContent = `${fmtNum(calc.sizing.installedKwp, 2)} kWp`;
+  applyWorld();
 }
 
 export function initLanding({ setNavCurrent, house }) {
@@ -1056,7 +1302,7 @@ export function initLanding({ setNavCurrent, house }) {
   setSmoothScroll(isHome());
   document.addEventListener('agrosol:view', (e) => {
     setSmoothScroll(e.detail?.view === 'home');
-    applySky();
+    applyWorld();
     requestSceneUpdate();
   });
 
@@ -1068,7 +1314,7 @@ export function initLanding({ setNavCurrent, house }) {
 
   initSplitHeadings();
   initReveal();
-  initSky($('sky'));
+  initWorld();
   initHero();
   initProjection();
   initDustDemo();

@@ -6,6 +6,18 @@ import { RoofImageAnalyzer } from './components/RoofImageAnalyzer.js';
 import { CadRoofReader } from './components/CadRoofReader.js';
 import { renderHouseSimulator } from './components/HouseSimulator.js';
 import { renderGenerationChart, renderPaybackChart, renderFinanceChart } from './components/Charts.js';
+import { createUsageHours } from './components/UsageHours.js';
+import { lookupStateCode } from './utils/geocode.js';
+import {
+  DEFAULT_USAGE_SHARE,
+  hourlyGenerationShape,
+  loadShape,
+  simultaneityFromShapes,
+  clampSimultaneity,
+  sanitizeUsageMask,
+  sanitizeUsageShare,
+  describeMask,
+} from './utils/usageProfile.js';
 import { downloadSimulationPdf } from './utils/pdfGenerator.js';
 import { $, escapeHtml, fmtInt, fmtNum, fmtMoney, fmtMoneyShort, animateNumber } from './utils/dom.js';
 import { IS_OFFICIAL_HOST, LEADS_WEBHOOK_URL, STORAGE_KEYS } from './config.js';
@@ -69,6 +81,14 @@ const state = {
   performanceRatio: 0.8,
   includeSelfCleaning: true,
   simultaneousRatio: 0.55,
+  // "O que liga e quando": horários marcados (24 bits) e parcela do consumo neles.
+  // Com horários marcados, o fator acima passa a ser calculado; o campo manual sobrepõe.
+  usageHours: null,
+  usageSharePct: DEFAULT_USAGE_SHARE,
+  simultManual: false,
+  // Precisão da estimativa: o que a pessoa já informou de fato
+  billTouched: false,
+  paramsReviewed: false,
   tariffGroup: 'B',
   peakTariff: 1.65,
   offPeakTariff: 0.62,
@@ -107,9 +127,11 @@ const state = {
 };
 
 let latestCalc = null;
+let latestUsage = null;
 let mapPicker = null;
 let roofAnalyzer = null;
 let cadReader = null;
+let usageHoursView = null;
 let router = null;
 let nasaFetchSeq = 0;
 let reverseGeoSeq = 0;
@@ -161,25 +183,17 @@ function applyLocationTariff(loc) {
 function syncTariffFromCoords(lat, lon) {
   applyLocationTariff(findNearestLocation(lat, lon));
 
+  // A consulta passa pela fila do Nominatim (1 por segundo) e só a mais recente é enviada
   const reqId = ++reverseGeoSeq;
-  fetch(`https://nominatim.openstreetmap.org/reverse?format=json&lat=${lat}&lon=${lon}&zoom=5`, {
-    headers: { Accept: 'application/json' },
-  })
-    .then((res) => (res.ok ? res.json() : null))
-    .then((data) => {
-      // Ignora respostas antigas e não sobrescreve uma tarifa que o usuário já digitou
-      if (reqId !== reverseGeoSeq || state.tariffManual || !data?.address) return;
-      const ufMatch = (data.address['ISO3166-2-lvl4'] || '').match(/^BR-([A-Z]{2})$/i);
-      if (!ufMatch) return;
-      const uf = ufMatch[1].toUpperCase();
-      const stateLoc = LOCATIONS.find((l) => l.uf === uf && !l.priority) || LOCATIONS.find((l) => l.uf === uf);
-      if (!stateLoc || (state.detectedUf === uf && state.tariff === stateLoc.defaultTariff)) return;
-      applyLocationTariff(stateLoc);
-      updateApp();
-    })
-    .catch(() => {
-      // Mantém a tarifa do polo mais próximo já aplicada acima
-    });
+  lookupStateCode(lat, lon).then((uf) => {
+    // Ignora respostas antigas e não sobrescreve uma tarifa que o usuário já digitou.
+    // Sem resposta, fica a tarifa do polo mais próximo já aplicada acima.
+    if (reqId !== reverseGeoSeq || state.tariffManual || !uf) return;
+    const stateLoc = LOCATIONS.find((l) => l.uf === uf && !l.priority) || LOCATIONS.find((l) => l.uf === uf);
+    if (!stateLoc || (state.detectedUf === uf && state.tariff === stateLoc.defaultTariff)) return;
+    applyLocationTariff(stateLoc);
+    updateApp();
+  });
 }
 
 function populateLocations() {
@@ -334,8 +348,57 @@ function updateAppNextFrame() {
   });
 }
 
+/* ---------- "O que liga e quando": horários de uso → fator de simultaneidade ---------- */
+let genShapeMemo = { key: '', shape: null };
+
+/** Curva horária de geração de um dia médio; refeita só quando local, plano do telhado ou clima mudam. */
+function generationShapeFor(calc) {
+  const { inputs, generation } = calc;
+  const monthlyGhi = generation.monthlyData.map((d) => d.ghi);
+  const key = [inputs.lat.toFixed(3), inputs.lon.toFixed(2), inputs.tiltDeg, inputs.azimuthDeg, monthlyGhi.join(',')].join('|');
+  if (genShapeMemo.key !== key) {
+    genShapeMemo = {
+      key,
+      shape: hourlyGenerationShape({
+        lat: inputs.lat,
+        lon: inputs.lon,
+        tiltDeg: inputs.tiltDeg,
+        azimuthDeg: inputs.azimuthDeg,
+        monthlyGhi,
+        monthlyWeights: generation.monthlyData.map((d) => d.generation),
+      }),
+    };
+  }
+  return genShapeMemo.shape;
+}
+
+/** Cruza, hora a hora, a geração do dia médio com o consumo nos horários marcados. Não altera o estado. */
+function computeUsage(calc) {
+  const genShape = generationShapeFor(calc);
+  if (!genShape) return null;
+  const cross = simultaneityFromShapes({
+    genShape,
+    loadShape: loadShape(state.usageHours || 0, state.usageSharePct),
+    dailyGenKwh: (calc.generation.monthlyGenerationAvg * 12) / 365,
+    dailyLoadKwh: (calc.inputs.effectiveMonthlyKwh * 12) / 365,
+  });
+  return { ...cross, hasHours: state.usageHours !== null, fromHours: clampSimultaneity(cross.ratio) };
+}
+
+/** Valor de referência da simultaneidade quando não há horários marcados nem ajuste manual. */
+const referenceSimultaneity = () => PRESETS[state.activePreset]?.simultaneousRatio ?? 0.55;
+
 function updateApp() {
-  latestCalc = computeCalc();
+  let calc = computeCalc();
+  const usage = computeUsage(calc);
+  // Com horários marcados (e sem valor manual), o fator sai do cruzamento hora a hora.
+  // Ele não muda o dimensionamento nem a geração: só a divisão entre uso na hora e injeção.
+  if (usage?.hasHours && !state.simultManual && Math.abs(usage.fromHours - state.simultaneousRatio) > 1e-6) {
+    state.simultaneousRatio = usage.fromHours;
+    calc = computeCalc();
+  }
+  latestCalc = calc;
+  latestUsage = usage;
 
   if (state.inputMode === 'kwh') {
     state.monthlyBill = Math.round(state.monthlyKwh * latestCalc.inputs.tariff);
@@ -361,6 +424,8 @@ function renderActiveView() {
   } else if (state.activeView === 'simulator') {
     renderGeoTelemetry(calc);
     renderWizardPanels(calc);
+    renderLiveStrip(calc);
+    if (state.wizardStep === 4) renderParamsStep(calc);
     if (state.wizardStep === 5) renderResults(calc);
   } else if (state.activeView === 'reports') {
     renderReports(calc);
@@ -487,6 +552,190 @@ function renderGeoTelemetry(calc) {
 }
 
 /* ========================================================================== */
+/* Simulador — estimativa ao vivo e precisão                                  */
+/* ========================================================================== */
+const DEFAULT_COORDS = { lat: state.lat, lon: state.lon };
+const PRECISION_CHECKS = [
+  ['bill', 'Sua conta'],
+  ['roof', 'Telhado medido'],
+  ['params', 'Parâmetros conferidos'],
+];
+
+/** O que a pessoa já informou de fato: é isso que define a precisão mostrada. */
+function precisionState() {
+  const checks = {
+    bill: state.billTouched,
+    roof: Boolean(getActiveRoofMetrics()),
+    params: state.paramsReviewed,
+  };
+  return { checks, level: Object.values(checks).filter(Boolean).length };
+}
+
+/** Próximo passo para a estimativa ficar mais precisa (ou um aviso que muda o resultado). */
+function nextPrecisionStep(calc, { forResults = false } = {}) {
+  const { checks } = precisionState();
+  if (!checks.bill) return { text: 'Informe o valor da sua conta de luz', action: 'bill' };
+  if (!checks.roof) {
+    const locationChosen = state.lat !== DEFAULT_COORDS.lat || state.lon !== DEFAULT_COORDS.lon;
+    return locationChosen ? { text: 'Falta medir o telhado', step: 3 } : { text: 'Falta marcar o local e medir o telhado', step: 1 };
+  }
+  const roof = getActiveRoofMetrics();
+  const capacity = roofCapacity(roof, calc.inputs.moduleSpec.areaM2);
+  if (!forResults && !calc.sizing.limitedByRoof && capacity < calc.sizing.requiredModuleCount) {
+    return { text: `O telhado medido comporta ${capacity} dos ${calc.sizing.requiredModuleCount} módulos: veja as opções`, step: 5, warn: true };
+  }
+  if (!checks.params) return { text: 'Falta conferir o consumo e os ajustes', step: 4 };
+  return forResults ? null : { text: 'Ver o resultado completo', step: 5 };
+}
+
+const precisionChecksHtml = (checks) =>
+  PRECISION_CHECKS.map(
+    ([key, label]) => `<li class="${checks[key] ? 'is-done' : ''}"><i aria-hidden="true"></i>${label}<span class="sr-only">: ${checks[key] ? 'feito' : 'pendente'}</span></li>`
+  ).join('');
+
+let liveAnnounceTimer = null;
+
+function renderLiveStrip(calc) {
+  const strip = $('live-strip');
+  if (!strip) return;
+  const { financial, sizing, inputs } = calc;
+  const onResults = state.wizardStep === 5;
+  strip.hidden = onResults;
+
+  const navLive = $('wizard-nav-live');
+  const { checks, level } = precisionState();
+  if (navLive) {
+    navLive.hidden = onResults;
+    navLive.innerHTML = `<span>Economia estimada <strong>${fmtMoney(financial.monthlySavings)}/mês</strong></span><span>precisão ${level} de 3</span>`;
+  }
+  if (onResults) return;
+
+  const setText = (id, text) => {
+    const el = $(id);
+    if (el) el.textContent = text;
+  };
+
+  // Campo da conta: o mesmo dado da Etapa 4, à mão desde a primeira tela
+  const kwhMode = state.inputMode === 'kwh';
+  setText('live-bill-label', kwhMode ? 'Seu consumo' : 'Sua conta de luz');
+  setText('live-bill-suffix', kwhMode ? 'kWh/mês' : '/mês');
+  const prefix = $('live-bill-prefix');
+  if (prefix) prefix.hidden = kwhMode;
+  const billInput = $('live-bill-input');
+  if (billInput && document.activeElement !== billInput) billInput.value = kwhMode ? state.monthlyKwh : state.monthlyBill;
+  setText(
+    'live-bill-note',
+    !state.billTouched
+      ? 'Valor de exemplo: digite o seu'
+      : kwhMode
+        ? `cerca de ${fmtMoney(state.monthlyBill)}/mês`
+        : `cerca de ${fmtInt(inputs.effectiveMonthlyKwh)} kWh/mês`
+  );
+
+  animateNumber($('live-savings'), financial.monthlySavings, (v) => fmtMoney(v));
+  setText('live-savings-note', `−${financial.savingsPercent}% na fatura`);
+  setText('live-system', `${fmtNum(sizing.installedKwp, 2)} kWp`);
+  setText('live-modules', `${sizing.moduleCount} módulos${sizing.limitedByRoof ? ' (limite do telhado)' : ''}`);
+  setText('live-payback', financial.paybackFormatted);
+  setText('live-invest', `investimento de ${fmtMoney(financial.investment.mid)}`);
+
+  setText('live-precision-level', `${level} de 3`);
+  const checksEl = $('live-checks');
+  if (checksEl) checksEl.innerHTML = precisionChecksHtml(checks);
+
+  const next = nextPrecisionStep(calc);
+  const nextBtn = $('live-next');
+  if (nextBtn) {
+    // Já na etapa indicada, o texto vira só um lembrete (não há para onde ir)
+    const isHere = next.step === state.wizardStep;
+    nextBtn.textContent = next.text;
+    nextBtn.dataset.step = next.step ? String(next.step) : '';
+    nextBtn.dataset.action = next.action || '';
+    nextBtn.disabled = isHere;
+    nextBtn.classList.toggle('is-warn', Boolean(next.warn));
+    nextBtn.classList.toggle('is-here', isHere);
+  }
+
+  // Leitores de tela: anuncia o resultado depois que a pessoa para de mexer
+  clearTimeout(liveAnnounceTimer);
+  liveAnnounceTimer = setTimeout(() => {
+    const text = `Estimativa atual: economia de ${fmtMoney(financial.monthlySavings)} por mês, sistema de ${fmtNum(sizing.installedKwp, 2)} kWp, retorno em ${financial.paybackFormatted}. Precisão ${level} de 3.`;
+    const el = $('live-announce');
+    if (el && el.textContent !== text) el.textContent = text;
+  }, 900);
+}
+
+/* ========================================================================== */
+/* Simulador — Etapa 4: horários de uso e valores automáticos                 */
+/* ========================================================================== */
+function renderParamsStep(calc) {
+  const { inputs, solarGeo, sizing, financial } = calc;
+  const usage = latestUsage;
+  const setText = (id, text) => {
+    const el = $(id);
+    if (el) el.textContent = text;
+  };
+
+  if (usage && usageHoursView) {
+    usageHoursView.update({
+      mask: state.usageHours,
+      sharePct: state.usageSharePct,
+      genKwh: usage.genKwh,
+      loadKwh: usage.loadKwh,
+      selfKwh: usage.selfKwh,
+      rawRatio: usage.ratio,
+      appliedRatio: state.simultaneousRatio,
+      source: state.simultManual ? 'manual' : usage.hasHours ? 'hours' : 'default',
+    });
+  }
+
+  // Cada ajuste técnico mostra o valor em uso e de onde ele veio
+  const stateTariff = LOCATIONS.find((l) => l.id === state.locationId)?.defaultTariff;
+  setText(
+    'auto-tariff',
+    state.tariffManual
+      ? `Editada manualmente.${stateTariff ? ` Média de ${state.detectedUf}: R$ ${fmtNum(stateTariff, 3)}/kWh.` : ''}`
+      : `Automática: média de ${state.detectedUf}, definida pelo local escolhido.`
+  );
+  setText('auto-module', state.modulePowerW === 585 ? 'Padrão do simulador: 585 Wp.' : 'Alterada por você. Padrão do simulador: 585 Wp.');
+
+  const manualOrientation = state.azimuthOverride !== null || state.tiltOverride !== null;
+  setText(
+    'auto-orientation',
+    `Em uso: ${inputs.azimuthLabel}, inclinação de ${inputs.tiltDeg}°. ${manualOrientation ? 'Ajustada manualmente.' : `Origem: ${state.orientationSource}.`}`
+  );
+  setText(
+    'auto-climate',
+    `Em uso: ${fmtNum(solarGeo.annualGhi, 2)} h de sol pleno por dia — ${solarGeo.isLiveNasa ? 'NASA POWER, climatologia de 20 anos para o ponto escolhido' : 'base regional (Atlas Solar)'}. Performance Ratio padrão: 80%.`
+  );
+  setText(
+    'auto-simult',
+    state.simultManual
+      ? `Definida manualmente.${usage?.hasHours ? ` Pelos horários marcados seria ${Math.round(usage.fromHours * 100)}%.` : ''}`
+      : usage?.hasHours
+        ? `Calculada pelos horários marcados (${describeMask(state.usageHours)}).`
+        : 'Valor de referência do simulador. Marque os horários em “O que liga e quando” para calcular.'
+  );
+  setText(
+    'auto-install',
+    `Em uso: rota de ~${fmtInt(sizing.cabling.caCableRunM)} m (${sizing.cabling.isMeasuredOnMap ? 'informada ou medida no mapa' : 'estimada pela área do arranjo'}) e R$ ${fmtNum(financial.investment.basePerWp, 2)}/Wp (${financial.investment.isCustomCost ? 'valor informado' : 'curva de mercado por porte'}).`
+  );
+
+  const edited = [
+    state.tariffManual && 'tarifa',
+    state.modulePowerW !== 585 && 'módulo',
+    manualOrientation && 'orientação',
+    state.simultManual && 'simultaneidade',
+    state.customCostPerWp && 'custo',
+  ].filter(Boolean);
+  const tariffNote = inputs.tariffGroup === 'A' ? 'Grupo A' : state.tariffManual ? 'manual' : `média de ${state.detectedUf}`;
+  setText(
+    'tech-summary',
+    `Tarifa R$ ${fmtNum(inputs.tariff, 3)}/kWh (${tariffNote}) · módulo de ${inputs.moduleSpec.powerW} Wp · ${inputs.azimuthLabel}, ${inputs.tiltDeg}° · ${fmtNum(solarGeo.annualGhi, 2)} h de sol/dia · PR ${Math.round(inputs.basePr * 100)}% · ${Math.round(state.simultaneousRatio * 100)}% usado na hora${edited.length ? `. Editado por você: ${edited.join(', ')}.` : '. Tudo automático.'}`
+  );
+}
+
+/* ========================================================================== */
 /* Resultados (Etapa 5) e análise financeira                                  */
 /* ========================================================================== */
 function kpiCardsHtml(calc) {
@@ -597,6 +846,22 @@ function renderResults(calc) {
   $('active-loc-strip').innerHTML = locStripHtml(calc);
   $('kpi-dashboard').innerHTML = kpiCardsHtml(calc);
   $('results-insights').innerHTML = insightsHtml(calc);
+
+  // Quanto desta estimativa vem de dados informados pela pessoa
+  const precisionEl = $('results-precision');
+  if (precisionEl) {
+    const { checks, level } = precisionState();
+    const next = nextPrecisionStep(calc, { forResults: true });
+    precisionEl.innerHTML = `
+      <span class="results-precision-level">Precisão desta estimativa: <strong>${level} de 3</strong></span>
+      <ul class="live-checks">${precisionChecksHtml(checks)}</ul>
+      ${
+        next
+          ? `<button type="button" class="live-next" data-step="${next.step || ''}" data-action="${next.action || ''}">${escapeHtml(next.text)}</button>`
+          : '<span class="results-precision-note">Os valores finais são confirmados na visita técnica.</span>'
+      }
+    `;
+  }
 
   $('eng-strip').innerHTML = `
     <div class="eng-item">
@@ -872,6 +1137,11 @@ const DRAFT_SCHEMA = {
   performanceRatio: [0.6, 0.92],
   includeSelfCleaning: 'bool',
   simultaneousRatio: [0.2, 0.85],
+  usageHours: [1, 0xffffff, 'nullable'],
+  usageSharePct: [50, 90],
+  simultManual: 'bool',
+  billTouched: 'bool',
+  paramsReviewed: 'bool',
   tariffGroup: ['A', 'B'],
   peakTariff: [0.4, 4],
   offPeakTariff: [0.25, 2.5],
@@ -970,6 +1240,14 @@ function restoreSimulationDraft() {
     const clean = sanitizeDraftValue(rule, draft[key]);
     if (clean !== undefined) state[key] = clean;
   });
+
+  // Horários de uso: só entram como inteiro de 24 bits e parcela conhecida
+  state.usageHours = sanitizeUsageMask(state.usageHours);
+  state.usageSharePct = sanitizeUsageShare(state.usageSharePct);
+  // Rascunhos e links anteriores a esse campo: a conta conta como "sua" se não for um dos cenários de referência
+  if (typeof draft.billTouched !== 'boolean') {
+    state.billTouched = !Object.values(PRESETS).some((p) => p.monthlyBill === state.monthlyBill || p.monthlyKwh === state.monthlyKwh);
+  }
 
   const surfaces = sanitizeSurfaces(draft.manualSurfaces);
   if (surfaces) state.manualSurfaces = surfaces;
@@ -1084,7 +1362,7 @@ function buildRoofGeometryHtml(r) {
 const STEP3_META = {
   satellite: {
     title: 'Modelar o telhado no mapa satélite',
-    desc: 'Clique nos cantos de cada telhado sobre a imagem. O sistema encaixa os módulos reais, soma vários telhados e mede cabos com linhas. Arraste um canto para ajustar; clique duplo remove.',
+    desc: 'Telhado retangular: clique em dois cantos de um mesmo lado e depois no lado oposto. Telhado irregular: use “Canto a canto”. O sistema encaixa os módulos reais, soma vários telhados e mede cabos com linhas. Arraste um canto para ajustar; clique duplo remove.',
   },
   drone: {
     title: 'Medição por foto de drone ou ortofoto',
@@ -1190,6 +1468,8 @@ function syncWizardStepperAndNav() {
 function goToWizardStep(step, { scroll = true } = {}) {
   const target = Math.min(5, Math.max(1, Number(step) || 1));
   const changed = target !== state.wizardStep;
+  // Quem passa pela Etapa 4 e segue para os resultados conferiu os parâmetros
+  if (state.wizardStep === 4 && target === 5) state.paramsReviewed = true;
   state.wizardStep = target;
 
   syncWizardStepperAndNav();
@@ -1199,7 +1479,8 @@ function goToWizardStep(step, { scroll = true } = {}) {
       mapPicker.setToolMode('pin');
       mapPicker.invalidateSize();
     } else if (target === 3 && state.roofSource === 'satellite') {
-      mapPicker.setToolMode('roof');
+      // Mantém a ferramenta de desenho em uso; na chegada, começa pelo retângulo em 3 cliques
+      mapPicker.setToolMode(['rect', 'roof', 'line'].includes(mapPicker.toolMode) ? mapPicker.toolMode : 'rect');
       mapPicker.moveTo(state.lat, state.lon, true, 19);
       mapPicker.invalidateSize();
     }
@@ -1211,7 +1492,19 @@ function goToWizardStep(step, { scroll = true } = {}) {
   }
 }
 
-function updateMapToolUI({ toolMode, canUndo, vertexCount, lineCount, hasPendingLine, totalCableDistanceM = 0, roofs = [], activeRoofIndex = 0 }) {
+function updateMapToolUI({
+  toolMode,
+  canUndo,
+  vertexCount,
+  lineCount,
+  hasPendingLine,
+  rectStage = 0,
+  rectSideM = 0,
+  rectNotice = null,
+  totalCableDistanceM = 0,
+  roofs = [],
+  activeRoofIndex = 0,
+}) {
   document.querySelectorAll('[data-map-tool]').forEach((btn) => {
     const active = btn.dataset.mapTool === toolMode;
     btn.classList.toggle('btn-tool-active', active);
@@ -1239,6 +1532,20 @@ function updateMapToolUI({ toolMode, canUndo, vertexCount, lineCount, hasPending
 
   if (state.wizardStep === 1) {
     hint.textContent = 'Clique sobre a propriedade no mapa (ou arraste o marcador) e depois avance para a próxima etapa.';
+  } else if (toolMode === 'rect') {
+    if (rectNotice === 'side') {
+      hint.textContent = 'Os dois cantos ficaram no mesmo ponto. Clique no outro canto do mesmo lado do telhado.';
+    } else if (rectNotice === 'width') {
+      hint.textContent = 'Clique mais longe do lado marcado para dar a largura do telhado.';
+    } else if (rectStage === 1) {
+      hint.textContent = 'Clique 2 de 3: agora o outro canto do mesmo lado do telhado. Esc cancela.';
+    } else if (rectStage === 2) {
+      hint.textContent = `Clique 3 de 3: lado de ${fmtNum(rectSideM)} m marcado. Clique em qualquer ponto do lado oposto para fechar o retângulo.`;
+    } else if (vertexCount >= 3) {
+      hint.textContent = `${activeName} desenhado. Arraste um canto para ajustar. Para outro telhado, clique no primeiro canto dele.`;
+    } else {
+      hint.textContent = `${activeName}, clique 1 de 3: clique em um canto do telhado. Depois, o outro canto do mesmo lado e, por fim, o lado oposto.`;
+    }
   } else if (toolMode === 'roof') {
     hint.textContent =
       vertexCount < 3
@@ -1277,7 +1584,7 @@ function chooseAddress(item) {
   setLocation(item.lat, item.lon, item.fullLabel || item.title);
 }
 
-function renderAddressDropdown(items) {
+function renderAddressDropdown(items, { emptyText } = {}) {
   const dd = $('address-dropdown');
   if (!dd) return;
   acItems = items || [];
@@ -1285,7 +1592,7 @@ function renderAddressDropdown(items) {
 
   dd.innerHTML =
     acItems.length === 0
-      ? `<div class="ac-empty">Nenhum endereço encontrado. Tente incluir a cidade e o estado (ex.: Holambra, SP).</div>`
+      ? `<div class="ac-empty">${escapeHtml(emptyText || 'Nenhum endereço encontrado. Tente incluir a cidade e o estado (ex.: Holambra, SP).')}</div>`
       : acItems
           .map(
             (item, idx) => `
@@ -1294,7 +1601,7 @@ function renderAddressDropdown(items) {
                 ${item.subtitle ? `<div class="ac-item-sub">${escapeHtml(item.subtitle)}</div>` : ''}
               </button>`
           )
-          .join('');
+          .join('') + '<div class="ac-foot">Endereços: Photon e Nominatim · dados © OpenStreetMap</div>';
 
   dd.classList.add('open');
   $('address-autocomplete-input')?.setAttribute('aria-expanded', 'true');
@@ -1601,6 +1908,9 @@ function bindEvents() {
     if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && !e.shiftKey && mapPicker.undo()) {
       e.preventDefault();
+    } else if (e.key === 'Escape' && mapPicker.cancelPending()) {
+      // Esc desiste do retângulo ou da linha começados
+      e.preventDefault();
     }
   });
 
@@ -1723,20 +2033,56 @@ function bindEvents() {
   addrInput.setAttribute('aria-expanded', 'false');
   addrInput.setAttribute('aria-label', 'Endereço, município ou propriedade');
 
-  const triggerAutocomplete = async () => {
+  /**
+   * `explicit: false` → sugestões enquanto a pessoa digita (Photon).
+   * `explicit: true`  → Enter ou botão Buscar (Nominatim, que não aceita busca a cada tecla).
+   */
+  const runAddressSearch = async ({ explicit }) => {
     const q = addrInput.value.trim();
+    const msg = $('geo-search-msg');
     if (q.length < 3) {
       closeAddressDropdown();
+      if (explicit && msg) {
+        msg.classList.add('is-error');
+        msg.textContent = 'Digite ao menos 3 letras do endereço ou da cidade.';
+      }
       return;
     }
-    const items = await mapPicker.autocompleteAddress(q);
-    if (items === null) return; // resposta obsoleta: já existe uma busca mais nova
-    renderAddressDropdown(items);
+    if (explicit && msg) {
+      msg.classList.remove('is-error');
+      msg.textContent = 'Buscando…';
+    }
+
+    const res = await mapPicker.findAddresses(q, { explicit });
+    // Resposta obsoleta: já existe uma busca mais nova ou o texto mudou
+    if (res.stale || addrInput.value.trim() !== q) return;
+
+    if (res.error) {
+      if (explicit) {
+        closeAddressDropdown();
+        msg.classList.add('is-error');
+        msg.textContent = 'Não foi possível buscar agora. Tente de novo em instantes ou clique direto no mapa.';
+      } else {
+        renderAddressDropdown([], { emptyText: 'Sugestões indisponíveis no momento. Pressione Enter para buscar.' });
+      }
+      return;
+    }
+
+    if (explicit) {
+      msg.textContent = '';
+      if (res.items.length === 1) {
+        chooseAddress(res.items[0]);
+        return;
+      }
+    }
+    renderAddressDropdown(res.items, explicit ? {} : { emptyText: 'Nenhuma sugestão. Pressione Enter para buscar o endereço completo.' });
+    // Depois de uma busca pedida, um segundo Enter já escolhe o primeiro resultado
+    if (explicit && res.items.length > 1) moveAddressFocus(1);
   };
 
   addrInput.addEventListener('input', () => {
     clearTimeout(acTimer);
-    acTimer = setTimeout(triggerAutocomplete, 320);
+    acTimer = setTimeout(() => runAddressSearch({ explicit: false }), 320);
   });
   addrInput.addEventListener('keydown', (e) => {
     if (e.key === 'ArrowDown') {
@@ -1751,12 +2097,12 @@ function bindEvents() {
       e.preventDefault();
       clearTimeout(acTimer);
       if (acFocus >= 0) chooseAddress(acItems[acFocus]);
-      else triggerAutocomplete();
+      else runAddressSearch({ explicit: true });
     }
   });
   on('address-search-btn', 'click', () => {
     clearTimeout(acTimer);
-    triggerAutocomplete();
+    runAddressSearch({ explicit: true });
   });
   on('address-dropdown', 'click', (e) => {
     const btn = e.target.closest('[data-ac-idx]');
@@ -1787,11 +2133,13 @@ function bindEvents() {
   on('input-kwh', 'input', (e) => {
     state.monthlyKwh = Math.max(80, Number(e.target.value) || 100);
     state.activePreset = null;
+    state.billTouched = true;
     scheduleUpdateApp();
   });
   on('input-bill', 'input', (e) => {
     state.monthlyBill = Math.max(100, Number(e.target.value) || 100);
     state.activePreset = null;
+    state.billTouched = true;
     scheduleUpdateApp();
   });
 
@@ -1800,7 +2148,71 @@ function bindEvents() {
     state.inputMode = 'bill';
     state.monthlyBill = Number(e.target.value);
     state.activePreset = null;
+    state.billTouched = true;
     updateAppNextFrame();
+  });
+
+  // --- Estimativa ao vivo (faixa do simulador) ---
+  // A conta pode ser informada já na primeira tela. Valores incompletos enquanto a pessoa digita não recalculam.
+  on('live-bill-input', 'input', (e) => {
+    const val = Number(e.target.value);
+    const kwhMode = state.inputMode === 'kwh';
+    if (!Number.isFinite(val) || val < (kwhMode ? 80 : 100)) return;
+    if (kwhMode) state.monthlyKwh = Math.min(500000, val);
+    else state.monthlyBill = Math.min(1000000, val);
+    state.activePreset = null;
+    state.billTouched = true;
+    scheduleUpdateApp();
+  });
+  on('live-bill-input', 'blur', (e) => {
+    e.target.value = state.inputMode === 'kwh' ? state.monthlyKwh : state.monthlyBill;
+  });
+
+  // Atalho da faixa (e da linha de precisão nos resultados) para o que falta informar
+  document.addEventListener('click', (e) => {
+    const btn = e.target.closest('.live-next');
+    if (!btn || btn.disabled) return;
+    if (btn.dataset.action === 'bill') {
+      if (state.wizardStep === 5) goToWizardStep(4);
+      const field = state.wizardStep === 4 ? $(state.inputMode === 'kwh' ? 'input-kwh' : 'input-bill') : $('live-bill-input');
+      field?.focus();
+      field?.select?.();
+    } else if (btn.dataset.step) {
+      goToWizardStep(Number(btn.dataset.step));
+    }
+  });
+
+  // --- Etapa 4: qualquer ajuste feito ali conta como parâmetros conferidos ---
+  const paramsPanel = document.querySelector('.wizard-panel[data-step="4"]');
+  const markParamsReviewed = (e) => {
+    if (state.paramsReviewed || e.target.closest('summary')) return;
+    state.paramsReviewed = true;
+  };
+  paramsPanel?.addEventListener('input', markParamsReviewed);
+  paramsPanel?.addEventListener('change', markParamsReviewed);
+  paramsPanel?.addEventListener('click', (e) => {
+    if (e.target.closest('button')) markParamsReviewed(e);
+  });
+
+  // --- "O que liga e quando" ---
+  usageHoursView = createUsageHours($('usage-hours-root'), {
+    onChange: (mask) => {
+      state.usageHours = sanitizeUsageMask(mask);
+      // Mexer nos horários devolve o cálculo a eles; sem horário nenhum, volta o valor de referência
+      state.simultManual = false;
+      if (state.usageHours === null) state.simultaneousRatio = referenceSimultaneity();
+      state.paramsReviewed = true;
+      updateApp();
+    },
+    onShare: (pct) => {
+      state.usageSharePct = sanitizeUsageShare(pct);
+      state.simultManual = false;
+      updateApp();
+    },
+    onUseHours: () => {
+      state.simultManual = false;
+      updateApp();
+    },
   });
 
   on('group-tariff-b', 'click', () => {
@@ -1842,6 +2254,10 @@ function bindEvents() {
   bindNumInput('input-hsp', 'hspOverride', 3.0, 7.5);
   bindNumInput('input-pr', 'performanceRatio', 70, 88, { transform: (v) => v / 100 });
   bindNumInput('input-simult', 'simultaneousRatio', 20, 85, { transform: (v) => v / 100 });
+  // O valor digitado aqui passa a valer no lugar do cálculo pelos horários
+  on('input-simult', 'input', (e) => {
+    if (Number.isFinite(Number(e.target.value)) && e.target.value.trim() !== '') state.simultManual = true;
+  });
 
   on('select-azimuth', 'change', (e) => {
     state.azimuthOverride = e.target.value === 'auto' ? null : Number(e.target.value);
@@ -1912,7 +2328,8 @@ function bindEvents() {
   document.querySelectorAll('[data-preset]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const key = btn.dataset.preset;
-      Object.assign(state, PRESETS[key], { activePreset: key });
+      // Cenário de referência: não é a conta da pessoa, e traz o seu próprio fator de simultaneidade
+      Object.assign(state, PRESETS[key], { activePreset: key, billTouched: false, simultManual: false });
       updateApp();
     });
   });
