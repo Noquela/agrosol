@@ -21,14 +21,22 @@ Abrir o `index.html` direto pelo sistema de arquivos não funciona, porque módu
 
 ## O que mudou
 
-### Visual e estrutura
+### Página inicial
 
-- Página inicial única com seções numeradas (diagnóstico, escopo técnico, comparativo, como funciona, ferramentas, normas, atendimento, dúvidas). As antigas abas "Engenharia" e "Normas ABNT" viraram seções; os endereços `#/engenharia` e `#/normas` continuam funcionando.
-- Estimativa de economia no topo da página, calculada pelo mesmo motor do simulador (controle da conta de luz e três cenários).
-- Ilustração interativa do fluxo de energia também na página inicial, acompanhando a estimativa.
-- Diagrama de atendimento desenhado a partir das coordenadas dos polos (distância em linha reta até Campinas).
-- Tipografia e ícones servidos pelo próprio site; Leaflet também. Nenhuma requisição a CDN para montar a página.
-- Layout para celular em todas as telas, incluindo o simulador.
+A página inicial foi desenhada em torno de uma ideia: ela é um dia de sol. A rolagem move o sol.
+
+- **Cenário.** Um desenho em WebGL (`src/ui/landscape.js`, sem bibliotecas) mostra a usina em perspectiva, as serras, a fazenda e a rede elétrica. Amanhece na abertura e anoitece na chamada final. Sem WebGL, entra um fundo estático.
+- **Abertura.** A tela se abre na linha do horizonte. Ao rolar, o sol nasce, o título sai linha a linha e a ficha de pré-dimensionamento sobe. A ficha calcula a economia com o mesmo motor do simulador.
+- **Projeção de 25 anos.** A rolagem avança o tempo sobre a curva de saldo acumulado da estimativa: ano, saldo, economia e geração mudam junto, e o payback é marcado quando a curva cruza o zero.
+- **Diagnóstico.** As três perdas correm em trilho horizontal. As barras do Fio B crescem, a poeira se acumula no módulo e as proteções entram conforme a rolagem.
+- **Escopo técnico.** Os três blocos se empilham como cartões.
+- **Como funciona.** A rolagem percorre o caminho da energia na ilustração, equipamento por equipamento, e termina com a operação à noite.
+- **Navegação.** A barra some ao descer e volta ao subir. Um pequeno arco mostra a posição na página como hora do dia, entre o nascer e o pôr do sol calculados para Campinas na data de hoje.
+- **Troca de tela.** O simulador e a análise financeira abrem em círculo a partir do ponto clicado.
+- As antigas abas "Engenharia" e "Normas ABNT" viraram seções; os endereços `#/engenharia` e `#/normas` continuam funcionando.
+- Tipografia, ícones, Leaflet e Lenis (rolagem suave, licença MIT) são servidos pelo próprio site. Nenhuma requisição a CDN para montar a página.
+
+Quem ativa "reduzir movimento" no sistema recebe a mesma página sem cenas presas à rolagem, sem rolagem suave e sem a abertura. No celular, a abertura e o diagnóstico ficam em fluxo normal; a projeção de 25 anos continua presa à rolagem.
 
 ### Simulador
 
@@ -76,15 +84,19 @@ Solar/
   src/config.js          domínios oficiais, webhook de leads
   src/engine/            motor de dimensionamento e geometria solar
   src/components/        mapa, foto de drone, CAD, ilustração, gráficos
-  src/ui/                roteador e efeitos da página inicial
+  src/ui/router.js       rotas por hash e troca de tela
+  src/ui/motion.js       rolagem suave, cenas ligadas à rolagem, títulos em linhas
+  src/ui/landing.js      cenas da página inicial
+  src/ui/landscape.js    cenário WebGL do dia
   src/utils/             formatação, paleta, gerador de PDF
   src/styles/            base.css, landing.css, app.css
   assets/                fontes e imagens
   vendor/leaflet/        Leaflet 1.9.4
+  vendor/lenis/          Lenis 1.3.30
 ```
 
 ## Verificação
 
-Testado em Chrome (1440 px e 390 px): carregamento sem erros de console, desenho de telhado no mapa, desfazer, alerta de área insuficiente, cálculo limitado ao telhado, validação do formulário, geração do PDF, link compartilhado, tentativa de injeção de HTML pelo link, rotas antigas, controles de financiamento, exportação CSV e menu no celular.
+Testado em Chrome, de 360 px a 1920 px de largura: carregamento sem erros de console, ausência de rolagem lateral, cada cena da página inicial em vários pontos da rolagem, troca de tela e volta, foco por teclado na ficha da abertura, página com "reduzir movimento", desenho de telhado no mapa, desfazer, alerta de área insuficiente, cálculo limitado ao telhado, validação do formulário, geração do PDF, link compartilhado, tentativa de injeção de HTML pelo link, rotas antigas, controles de financiamento, exportação CSV e menu no celular.
 
-Não testado em aparelho físico (toque real) nem em Safari.
+Não testado em aparelho físico (toque real), em Safari nem em Firefox. O desempenho do cenário WebGL foi medido só em placa de vídeo dedicada; em vídeo integrado ele reduz a própria resolução se a taxa de quadros cair, mas isso não foi medido.

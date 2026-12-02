@@ -10,7 +10,7 @@ import { downloadSimulationPdf } from './utils/pdfGenerator.js';
 import { $, escapeHtml, fmtInt, fmtNum, fmtMoney, fmtMoneyShort, animateNumber } from './utils/dom.js';
 import { IS_OFFICIAL_HOST, LEADS_WEBHOOK_URL, STORAGE_KEYS } from './config.js';
 import { initRouter } from './ui/router.js';
-import { initLanding, setRangeFill } from './ui/landing.js';
+import { initLanding, setRangeFill, updateLandingCalc } from './ui/landing.js';
 
 document.documentElement.classList.add('js');
 
@@ -357,6 +357,7 @@ function renderActiveView() {
   if (state.activeView === 'home') {
     renderHero(calc);
     renderHouse('landing', calc);
+    updateLandingCalc(calc, { monthlyBill: state.monthlyBill, locationLabel: state.locationLabel });
   } else if (state.activeView === 'simulator') {
     renderGeoTelemetry(calc);
     renderWizardPanels(calc);
@@ -1968,7 +1969,17 @@ router = initRouter({
   },
 });
 
-initLanding({ setNavCurrent: router.setNavCurrent });
+initLanding({
+  setNavCurrent: router.setNavCurrent,
+  // A rolagem da seção "Como funciona" alterna a ilustração entre dia e noite
+  house: {
+    getMode: () => state.house.landing.mode,
+    setMode: (mode) => {
+      state.house.landing.mode = mode;
+      if (latestCalc) renderHouse('landing', latestCalc);
+    },
+  },
+});
 
 // No celular a ficha técnica começa recolhida para encurtar a tela de resultados
 if (window.matchMedia('(max-width: 700px)').matches) {

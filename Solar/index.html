@@ -14,7 +14,7 @@
   <meta property="og:site_name" content="AgroSol Engenharia" />
   <meta property="og:title" content="AgroSol Engenharia — Energia solar para o agronegócio" />
   <meta property="og:description" content="Simule sua usina solar rural em 5 etapas: mapa satélite, medição do telhado, dados NASA POWER, payback em 25 anos e resumo técnico em PDF." />
-  <meta property="og:image" content="https://noquela.github.io/agrosol/Solar/assets/img/og.png" />
+  <meta property="og:image" content="https://noquela.github.io/agrosol/Solar/assets/img/og.jpg" />
   <meta property="og:image:width" content="1200" />
   <meta property="og:image:height" content="630" />
   <meta name="twitter:card" content="summary_large_image" />
@@ -22,6 +22,23 @@
   <link rel="icon" href="./assets/img/favicon.svg" type="image/svg+xml" />
   <link rel="apple-touch-icon" href="./assets/img/apple-touch-icon.png" />
   <link rel="manifest" href="./manifest.webmanifest" />
+
+  <script>
+    // Marca que o JavaScript está ativo antes do primeiro desenho (evita piscar os títulos animados).
+    // "motion" libera as cenas presas à rolagem; fica de fora para quem pede menos movimento.
+    (function () {
+      var root = document.documentElement;
+      root.classList.add('js');
+      if (!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches)) root.classList.add('motion');
+      // Se os módulos não carregarem, a página volta a ser um documento comum, com tudo visível
+      setTimeout(function () {
+        if (window.__agrosolReady) return;
+        root.classList.remove('js', 'motion', 'has-intro');
+        var intro = document.getElementById('intro');
+        if (intro) intro.remove();
+      }, 6000);
+    })();
+  </script>
 
   <script>
     // Cópias de demonstração (fora do domínio oficial) não devem ser indexadas nem competir com o site oficial.
@@ -51,11 +68,11 @@
   <link rel="preload" href="./assets/fonts/dm-sans-latin.woff2" as="font" type="font/woff2" crossorigin />
   <link rel="stylesheet" href="./assets/fonts/fonts.css" />
   <link rel="stylesheet" href="./vendor/leaflet/leaflet.css" />
-  <link rel="stylesheet" href="./src/styles/base.css?v=22" />
-  <link rel="stylesheet" href="./src/styles/landing.css?v=22" />
-  <link rel="stylesheet" href="./src/styles/app.css?v=22" />
+  <link rel="stylesheet" href="./src/styles/base.css?v=30" />
+  <link rel="stylesheet" href="./src/styles/landing.css?v=30" />
+  <link rel="stylesheet" href="./src/styles/app.css?v=30" />
   <script defer src="./vendor/leaflet/leaflet.js"></script>
-  <script type="module" src="./src/app.js?v=22"></script>
+  <script type="module" src="./src/app.js?v=30"></script>
 </head>
 <body>
 
@@ -92,6 +109,26 @@
 
   <a class="skip-link" href="#main">Pular para o conteúdo</a>
 
+  <!-- Abertura: a linha do horizonte se desenha e a tela se abre sobre o cenário -->
+  <div class="intro" id="intro" aria-hidden="true">
+    <div class="intro-half intro-top"><span class="intro-mark"><span>AgroSol Engenharia</span></span></div>
+    <div class="intro-half intro-bottom"><span class="intro-coord">22°54′S 47°03′O</span></div>
+    <i class="intro-line"></i>
+  </div>
+  <script>
+    // A abertura só aparece na primeira visita da sessão, na página inicial e sem "reduzir movimento"
+    (function () {
+      var el = document.getElementById('intro');
+      var hash = (location.hash || '').replace(/^#\/?/, '').toLowerCase();
+      var appRoute = /^(simulador|localizacao|graficos)/.test(hash) || /[?&]sim=/.test(location.search);
+      var reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      var seen = false;
+      try { seen = sessionStorage.getItem('agrosol_intro') === '1'; } catch (e) {}
+      if (appRoute || reduce || seen) el.remove();
+      else document.documentElement.classList.add('has-intro');
+    })();
+  </script>
+
   <!-- ==================== NAVEGAÇÃO ==================== -->
   <header class="nav" id="site-nav">
     <div class="container nav-inner">
@@ -113,6 +150,15 @@
       </nav>
 
       <div class="nav-actions">
+        <div class="nav-day" id="nav-day" aria-hidden="true">
+          <svg viewBox="0 0 46 24" width="46" height="24">
+            <path class="nav-day-arc" d="M3 21 A20 20 0 0 1 43 21"/>
+            <path class="nav-day-done" id="nav-day-done" d="M3 21 A20 20 0 0 1 43 21" pathLength="1"/>
+            <line class="nav-day-ground" x1="0" y1="21.5" x2="46" y2="21.5"/>
+            <circle class="nav-day-sun" id="nav-day-sun" cx="3" cy="21" r="3.4"/>
+          </svg>
+          <span id="nav-day-time">--:--</span>
+        </div>
         <a href="#/simulador" class="btn btn-sun btn-sm nav-cta">
           Abrir simulador
           <svg width="16" height="16" aria-hidden="true"><use href="#i-arrow"/></svg>
@@ -145,122 +191,188 @@
     <!-- ========================================================================= -->
     <div class="view is-active" id="view-home" data-view="home">
 
-      <!-- ABERTURA -->
+      <!-- Cenário do dia: um único canvas fixo atrás da abertura e da chamada final -->
+      <canvas class="sky" id="sky" aria-hidden="true"></canvas>
+
+      <!-- ABERTURA: o sol nasce conforme a página rola -->
       <section class="hero on-dark" id="sec-hero">
-        <canvas class="hero-canvas" id="hero-canvas" aria-hidden="true"></canvas>
-        <div class="hero-shade" aria-hidden="true"></div>
+        <div class="hero-pin">
+          <div class="hero-stage" id="hero-stage">
 
-        <div class="container hero-grid">
-          <div class="hero-copy">
-            <p class="eyebrow">Engenharia fotovoltaica turnkey • Atendimento em SP e Sul de Minas</p>
-            <h1 class="hero-title">Engenharia solar aplicada a cargas produtivas do campo.</h1>
-            <p class="hero-lead">
-              Dimensionamento, fornecimento e comissionamento para aviários, pecuária leiteira,
-              cafeicultura e câmaras frias. Sistemas com <strong>kit autolimpante integrado</strong>,
-              conformidade à <strong>ABNT NBR 17193:2025</strong> e documentação técnica estruturada
-              para linhas de crédito rural como o <strong>Pronamp</strong>.
-            </p>
-
-            <div class="hero-actions">
-              <a href="#/simulador" class="btn btn-sun btn-lg">
-                Abrir simulador
-                <svg width="18" height="18" aria-hidden="true"><use href="#i-arrow"/></svg>
-              </a>
-              <a href="#/graficos" class="btn btn-ghost btn-lg">Ver gráficos e relatório PDF</a>
+            <div class="hero-beat hero-beat-1" id="hero-beat-1">
+              <div class="container hero-b1">
+                <p class="eyebrow hero-fade">Engenharia fotovoltaica turnkey • Atendimento em SP e Sul de Minas</p>
+                <div class="hero-bottom">
+                  <h1 class="hero-title" data-split="manual">Engenharia solar aplicada a cargas produtivas do campo.</h1>
+                  <div class="hero-row hero-fade">
+                    <div class="hero-actions">
+                      <a href="#/simulador" class="btn btn-sun btn-lg" data-magnetic>
+                        Abrir simulador
+                        <svg width="18" height="18" aria-hidden="true"><use href="#i-arrow"/></svg>
+                      </a>
+                      <a href="#/graficos" class="btn btn-ghost btn-lg">Ver gráficos e relatório PDF</a>
+                    </div>
+                    <p class="hero-scroll" aria-hidden="true"><span>Role para o sol nascer</span><i></i></p>
+                  </div>
+                </div>
+              </div>
             </div>
 
-            <dl class="hero-specs">
-              <div>
-                <dt>Normas aplicadas</dt>
-                <dd>ABNT NBR 16690, 16612 e 17193:2025</dd>
+            <div class="hero-beat hero-beat-2" id="hero-beat-2">
+              <div class="container hero-b2">
+                <div class="hero-detail">
+                  <p class="hero-lead">
+                    Dimensionamento, fornecimento e comissionamento para aviários, pecuária leiteira,
+                    cafeicultura e câmaras frias. Sistemas com <strong>kit autolimpante integrado</strong>,
+                    conformidade à <strong>ABNT NBR 17193:2025</strong> e documentação técnica estruturada
+                    para linhas de crédito rural como o <strong>Pronamp</strong>.
+                  </p>
+
+                  <dl class="hero-specs">
+                    <div>
+                      <dt>Normas aplicadas</dt>
+                      <dd>ABNT NBR 16690, 16612 e 17193:2025</dd>
+                    </div>
+                    <div>
+                      <dt>Crédito rural</dt>
+                      <dd>Dossiê técnico compatível com Pronamp</dd>
+                    </div>
+                    <div>
+                      <dt>Área de atendimento</dt>
+                      <dd>Raio operacional de 6h a partir de Campinas-SP</dd>
+                    </div>
+                  </dl>
+                </div>
+
+                <!-- Pré-dimensionamento rápido: usa o mesmo motor de cálculo do simulador -->
+                <aside class="sheet" id="quick-calc" aria-labelledby="quick-calc-title">
+                  <div class="sheet-head">
+                    <span>Pré-dimensionamento rápido</span>
+                    <span id="hero-source">Base regional</span>
+                  </div>
+
+                  <div class="sheet-body">
+                    <h2 id="quick-calc-title">Quanto a sua propriedade pode economizar?</h2>
+
+                    <div class="sheet-presets" role="group" aria-label="Perfil de consumo">
+                      <button type="button" class="preset-chip" data-preset="low">Sede / residência</button>
+                      <button type="button" class="preset-chip active" data-preset="medium">Ordenha / sítio</button>
+                      <button type="button" class="preset-chip" data-preset="high">Aviário / câmara fria</button>
+                    </div>
+
+                    <label class="sheet-slider" for="hero-bill-range">
+                      <span>Conta de luz média</span>
+                      <output id="hero-bill-value" for="hero-bill-range">R$ 2.455/mês</output>
+                    </label>
+                    <input type="range" class="range range-light" id="hero-bill-range" min="300" max="15000" step="50" value="2450" aria-describedby="hero-loc" />
+                    <div class="range-scale" aria-hidden="true"><span>R$ 300</span><span>R$ 15.000</span></div>
+                  </div>
+
+                  <dl class="sheet-rows" aria-live="polite">
+                    <div class="sheet-row sheet-row-main">
+                      <dt>Economia estimada</dt>
+                      <dd><span id="hero-savings">R$ 2.179</span><small>/mês</small></dd>
+                      <dd class="sheet-sub" id="hero-savings-sub">−89% na fatura</dd>
+                    </div>
+                    <div class="sheet-row">
+                      <dt>Sistema</dt>
+                      <dd id="hero-kwp">18,72 kWp</dd>
+                      <dd class="sheet-sub" id="hero-modules">32 módulos</dd>
+                    </div>
+                    <div class="sheet-row">
+                      <dt>Payback</dt>
+                      <dd id="hero-payback">2 anos</dd>
+                      <dd class="sheet-sub">retorno do capital</dd>
+                    </div>
+                    <div class="sheet-row">
+                      <dt>Em 25 anos</dt>
+                      <dd id="hero-profit">R$ 1,4 mi</dd>
+                      <dd class="sheet-sub">lucro líquido</dd>
+                    </div>
+                  </dl>
+
+                  <div class="sheet-foot">
+                    <span id="hero-loc">Campinas / Região (SP)</span>
+                    <a href="#/simulador">Refinar com mapa e telhado <svg width="14" height="14" aria-hidden="true"><use href="#i-arrow"/></svg></a>
+                  </div>
+                </aside>
               </div>
-              <div>
-                <dt>Crédito rural</dt>
-                <dd>Dossiê técnico compatível com Pronamp</dd>
+            </div>
+
+            <div class="hero-strip hero-fade">
+              <div class="container">
+                <span>22°54′S 47°03′O · Campinas-SP</span>
+                <span id="sun-today"></span>
+                <span>Irradiação: NASA POWER</span>
               </div>
-              <div>
-                <dt>Área de atendimento</dt>
-                <dd>Raio operacional de 6h a partir de Campinas-SP</dd>
-              </div>
-            </dl>
+            </div>
           </div>
+        </div>
+      </section>
 
-          <!-- Pré-dimensionamento rápido: usa o mesmo motor de cálculo do simulador -->
-          <aside class="sheet" id="quick-calc" aria-labelledby="quick-calc-title">
-            <div class="sheet-head">
-              <span>Pré-dimensionamento rápido</span>
-              <span id="hero-source">Base regional</span>
+      <!-- PROJEÇÃO: a rolagem avança os 25 anos da estimativa acima -->
+      <section class="proj" id="sec-projecao" aria-labelledby="proj-title">
+        <div class="proj-pin">
+          <div class="proj-stage">
+            <div class="container proj-grid">
+              <header class="proj-head">
+                <span class="kicker">Projeção em 25 anos</span>
+                <h2 id="proj-title">O saldo da usina, ano a ano.</h2>
+                <p id="proj-context">Conta de R$ 2.450/mês · Campinas / Região (SP)</p>
+              </header>
+
+              <div class="proj-readout">
+                <div class="proj-year">
+                  <span>Ano</span>
+                  <strong id="proj-year">0</strong>
+                  <small>de 25</small>
+                </div>
+                <div class="proj-balance">
+                  <span>Saldo acumulado</span>
+                  <strong id="proj-balance">R$ 0</strong>
+                  <small id="proj-status">Investimento ainda não recuperado</small>
+                </div>
+                <dl class="proj-rows">
+                  <div><dt>Investimento estimado</dt><dd id="proj-invest">—</dd></div>
+                  <div><dt>Economia no ano</dt><dd id="proj-savings">—</dd></div>
+                  <div><dt>Geração no ano</dt><dd id="proj-gen">—</dd></div>
+                </dl>
+              </div>
+
+              <figure class="proj-figure">
+                <div class="proj-chart" id="proj-chart"></div>
+              </figure>
+
+              <footer class="proj-foot">
+                <p class="fine" id="proj-assumptions">Estimativa preliminar calculada com as premissas do simulador.</p>
+                <a href="#/graficos" class="link-arrow">Abrir a análise financeira completa <svg width="16" height="16" aria-hidden="true"><use href="#i-arrow"/></svg></a>
+              </footer>
             </div>
-
-            <div class="sheet-body">
-              <h2 id="quick-calc-title">Quanto a sua propriedade pode economizar?</h2>
-
-              <div class="sheet-presets" role="group" aria-label="Perfil de consumo">
-                <button type="button" class="preset-chip" data-preset="low">Sede / residência</button>
-                <button type="button" class="preset-chip active" data-preset="medium">Ordenha / sítio</button>
-                <button type="button" class="preset-chip" data-preset="high">Aviário / câmara fria</button>
-              </div>
-
-              <label class="sheet-slider" for="hero-bill-range">
-                <span>Conta de luz média</span>
-                <output id="hero-bill-value" for="hero-bill-range">R$ 2.455/mês</output>
-              </label>
-              <input type="range" class="range range-light" id="hero-bill-range" min="300" max="15000" step="50" value="2450" aria-describedby="hero-loc" />
-              <div class="range-scale" aria-hidden="true"><span>R$ 300</span><span>R$ 15.000</span></div>
-            </div>
-
-            <dl class="sheet-rows" aria-live="polite">
-              <div class="sheet-row sheet-row-main">
-                <dt>Economia estimada</dt>
-                <dd><span id="hero-savings">R$ 2.179</span><small>/mês</small></dd>
-                <dd class="sheet-sub" id="hero-savings-sub">−89% na fatura</dd>
-              </div>
-              <div class="sheet-row">
-                <dt>Sistema</dt>
-                <dd id="hero-kwp">18,72 kWp</dd>
-                <dd class="sheet-sub" id="hero-modules">32 módulos</dd>
-              </div>
-              <div class="sheet-row">
-                <dt>Payback</dt>
-                <dd id="hero-payback">2 anos</dd>
-                <dd class="sheet-sub">retorno do capital</dd>
-              </div>
-              <div class="sheet-row">
-                <dt>Em 25 anos</dt>
-                <dd id="hero-profit">R$ 1,4 mi</dd>
-                <dd class="sheet-sub">lucro líquido</dd>
-              </div>
-            </dl>
-
-            <div class="sheet-foot">
-              <span id="hero-loc">Campinas / Região (SP)</span>
-              <a href="#/simulador">Refinar com mapa e telhado <svg width="14" height="14" aria-hidden="true"><use href="#i-arrow"/></svg></a>
-            </div>
-          </aside>
+          </div>
         </div>
       </section>
 
       <!-- INDICADORES DE REFERÊNCIA -->
-      <section class="metrics on-dark" aria-label="Parâmetros de referência">
+      <section class="metrics" aria-label="Parâmetros de referência">
         <div class="container">
           <div class="metrics-strip">
-            <div class="metric-cell">
-              <span class="metric-val">Até 90%</span>
+            <div class="metric-cell" data-reveal style="--i:0">
+              <span class="metric-val"><span>Até 90%</span></span>
               <h3>Redução na fatura elétrica</h3>
               <p>Abatimento proporcional ao consumo compensável, mantendo apenas o custo mínimo de disponibilidade.</p>
             </div>
-            <div class="metric-cell">
-              <span class="metric-val metric-val-accent">2 a 3 anos</span>
+            <div class="metric-cell" data-reveal style="--i:1">
+              <span class="metric-val metric-val-accent"><span>2 a 3 anos</span></span>
               <h3>Payback estimado no agro</h3>
               <p>Cargas diurnas contínuas elevam o autoconsumo instantâneo e aceleram o retorno do capital.</p>
             </div>
-            <div class="metric-cell">
-              <span class="metric-val">Até 100%</span>
+            <div class="metric-cell" data-reveal style="--i:2">
+              <span class="metric-val"><span>Até 100%</span></span>
               <h3>Enquadramento via Pronamp</h3>
               <p>Estruturação técnica voltada a bancos e cooperativas, permitindo alinhar parcela à economia mensal.</p>
             </div>
-            <div class="metric-cell">
-              <span class="metric-val">25 anos</span>
+            <div class="metric-cell" data-reveal style="--i:3">
+              <span class="metric-val"><span>25 anos</span></span>
               <h3>Horizonte de geração</h3>
               <p>Módulos Tier-1 com garantia linear de desempenho, cabeamento XLPE UV/LSZH e emissão de ART.</p>
             </div>
@@ -268,91 +380,108 @@
         </div>
       </section>
 
-      <!-- 01 DIAGNÓSTICO -->
-      <section class="section" id="sec-diagnostico">
-        <div class="container">
-          <header class="section-head">
-            <span class="kicker"><b>01</b>Diagnóstico operacional</span>
-            <h2>Pontos críticos de perda elétrica em propriedades rurais</h2>
-          </header>
+      <!-- 01 DIAGNÓSTICO: trilho horizontal com as três pranchas -->
+      <section class="diag on-dark" id="sec-diagnostico">
+        <div class="diag-pin" id="diag-pin">
+          <div class="diag-stage">
+            <div class="diag-track" id="diag-track">
+              <header class="section-head diag-intro" data-reveal>
+                <span class="kicker"><b>01</b>Diagnóstico operacional</span>
+                <h2 data-split>Pontos críticos de perda elétrica em propriedades rurais</h2>
+                <p class="diag-hint" aria-hidden="true"><span>Continue rolando</span><svg width="18" height="18"><use href="#i-arrow"/></svg></p>
+              </header>
 
-          <div class="loss-grid">
-            <article class="loss">
-              <span class="loss-num">01</span>
-              <h3>Tarifa cheia e impacto da Lei 14.300 (Fio B)</h3>
-              <p>Sem subsídios rurais anteriores, cargas contínuas (ordenha, resfriamento e climatização) operam próximas a <strong class="nowrap">R$ 0,982/kWh</strong>. O dimensionamento prioriza autoconsumo simultâneo.</p>
-              <figure class="fiob reveal" aria-label="Escalonamento do Fio B pela Lei 14.300: 15% em 2023, 30% em 2024, 45% em 2025, 60% em 2026, 75% em 2027 e 90% em 2028">
-                <div class="fiob-bars" aria-hidden="true">
-                  <div class="fiob-bar" style="--h:15%"><b>15%</b><span>2023</span></div>
-                  <div class="fiob-bar" style="--h:30%"><b>30%</b><span>2024</span></div>
-                  <div class="fiob-bar" style="--h:45%"><b>45%</b><span>2025</span></div>
-                  <div class="fiob-bar is-now" style="--h:60%"><b>60%</b><span>2026</span></div>
-                  <div class="fiob-bar" style="--h:75%"><b>75%</b><span>2027</span></div>
-                  <div class="fiob-bar" style="--h:90%"><b>90%</b><span>2028</span></div>
+              <article class="loss" data-board>
+                <span class="loss-num" aria-hidden="true">01</span>
+                <div class="loss-copy">
+                  <h3>Tarifa cheia e impacto da Lei 14.300 (Fio B)</h3>
+                  <p>Sem subsídios rurais anteriores, cargas contínuas (ordenha, resfriamento e climatização) operam próximas a <strong class="nowrap">R$ 0,982/kWh</strong>. O dimensionamento prioriza autoconsumo simultâneo.</p>
                 </div>
-                <figcaption>Parcela do Fio B cobrada sobre a energia injetada na rede, pela Lei 14.300/2022. A energia consumida no instante em que é gerada fica fora dessa cobrança.</figcaption>
-              </figure>
-            </article>
-
-            <article class="loss">
-              <span class="loss-num">02</span>
-              <h3>Queda de geração por poeira e particulados</h3>
-              <p>Resíduos de lavoura e estradas reduzem o rendimento mensal dos módulos. A limpeza automatizada evita perdas acumuladas e dispensa trabalho frequente em altura.</p>
-              <div class="dust-demo" id="dust-demo">
-                <div class="dust-panel" aria-hidden="true">
-                  <div class="dust-cells"></div>
-                  <div class="dust-layer"></div>
-                  <div class="dust-water"></div>
-                  <div class="dust-bar"><i></i><i></i><i></i><i></i><i></i></div>
-                </div>
-                <div class="dust-info">
-                  <div class="dust-meter">
-                    <span>Geração do módulo</span>
-                    <strong id="dust-meter-value">93%</strong>
+                <figure class="fiob" aria-label="Escalonamento do Fio B pela Lei 14.300: 15% em 2023, 30% em 2024, 45% em 2025, 60% em 2026, 75% em 2027 e 90% em 2028">
+                  <div class="fiob-bars" aria-hidden="true">
+                    <div class="fiob-bar" style="--h:15%"><b>15%</b><span>2023</span></div>
+                    <div class="fiob-bar" style="--h:30%"><b>30%</b><span>2024</span></div>
+                    <div class="fiob-bar" style="--h:45%"><b>45%</b><span>2025</span></div>
+                    <div class="fiob-bar is-now" style="--h:60%"><b>60%</b><span>2026</span></div>
+                    <div class="fiob-bar" style="--h:75%"><b>75%</b><span>2027</span></div>
+                    <div class="fiob-bar" style="--h:90%"><b>90%</b><span>2028</span></div>
                   </div>
-                  <button type="button" class="btn btn-outline btn-sm" id="dust-btn">
-                    <svg width="15" height="15" aria-hidden="true"><use href="#i-drop"/></svg>
-                    Acionar kit autolimpante
-                  </button>
-                </div>
-                <p class="fine">Premissa do simulador: 7% de perda anual de geração sem limpeza automatizada.</p>
-              </div>
-            </article>
+                  <figcaption>Parcela do Fio B cobrada sobre a energia injetada na rede, pela Lei 14.300/2022. A energia consumida no instante em que é gerada fica fora dessa cobrança.</figcaption>
+                </figure>
+              </article>
 
-            <article class="loss">
-              <span class="loss-num">03</span>
-              <h3>Risco elétrico e exigências do seguro rural</h3>
-              <p>Instalações fora da norma elevam o risco de arco elétrico e podem comprometer a cobertura do seguro. O projeto segue a NBR 17193:2025, com AFCI, desligamento rápido e emissão de ART.</p>
-              <ul class="guard-list">
-                <li><b>AFCI</b><span>Interrupção de arco elétrico</span></li>
-                <li><b>RSD</b><span>Desligamento rápido para equipes de emergência</span></li>
-                <li><b>ART</b><span>Emitida por engenheiro legalmente habilitado</span></li>
-                <li><b>NBR 17193:2025</b><span>Prevenção a incêndios</span></li>
-              </ul>
-            </article>
+              <article class="loss" data-board>
+                <span class="loss-num" aria-hidden="true">02</span>
+                <div class="loss-copy">
+                  <h3>Queda de geração por poeira e particulados</h3>
+                  <p>Resíduos de lavoura e estradas reduzem o rendimento mensal dos módulos. A limpeza automatizada evita perdas acumuladas e dispensa trabalho frequente em altura.</p>
+                </div>
+                <div class="dust-demo" id="dust-demo">
+                  <div class="dust-panel" aria-hidden="true">
+                    <div class="dust-cells"></div>
+                    <div class="dust-layer"></div>
+                    <div class="dust-water"></div>
+                    <div class="dust-bar"><i></i><i></i><i></i><i></i><i></i></div>
+                  </div>
+                  <div class="dust-info">
+                    <div class="dust-meter">
+                      <span>Geração do módulo</span>
+                      <strong id="dust-meter-value">93%</strong>
+                    </div>
+                    <button type="button" class="btn btn-outline btn-sm" id="dust-btn">
+                      <svg width="15" height="15" aria-hidden="true"><use href="#i-drop"/></svg>
+                      Acionar kit autolimpante
+                    </button>
+                  </div>
+                  <p class="fine">Premissa do simulador: 7% de perda anual de geração sem limpeza automatizada.</p>
+                </div>
+              </article>
+
+              <article class="loss" data-board>
+                <span class="loss-num" aria-hidden="true">03</span>
+                <div class="loss-copy">
+                  <h3>Risco elétrico e exigências do seguro rural</h3>
+                  <p>Instalações fora da norma elevam o risco de arco elétrico e podem comprometer a cobertura do seguro. O projeto segue a NBR 17193:2025, com AFCI, desligamento rápido e emissão de ART.</p>
+                </div>
+                <ul class="guard-list">
+                  <li><b>AFCI</b><span>Interrupção de arco elétrico</span></li>
+                  <li><b>RSD</b><span>Desligamento rápido para equipes de emergência</span></li>
+                  <li><b>ART</b><span>Emitida por engenheiro legalmente habilitado</span></li>
+                  <li><b>NBR 17193:2025</b><span>Prevenção a incêndios</span></li>
+                </ul>
+              </article>
+            </div>
+
+            <div class="diag-progress" aria-hidden="true">
+              <div class="container">
+                <span id="diag-count">01 / 03</span>
+                <i><b id="diag-bar"></b></i>
+              </div>
+            </div>
           </div>
         </div>
       </section>
 
       <!-- 02 ESCOPO TÉCNICO -->
-      <section class="section section-tint" id="sec-engenharia">
+      <section class="section" id="sec-engenharia">
         <div class="container split">
-          <header class="section-head split-intro">
+          <header class="section-head split-intro" data-reveal>
             <span class="kicker"><b>02</b>Escopo técnico</span>
-            <h2>Engenharia projetada para operação contínua no campo</h2>
+            <h2 data-split>Engenharia projetada para operação contínua no campo</h2>
             <p>Cada projeto parte da curva real de carga da propriedade, das condições ambientais locais e das exigências de segurança contra sinistros.</p>
-            <a href="#/simulador" class="btn btn-primary">
+            <a href="#/simulador" class="btn btn-primary" data-magnetic>
               Abrir simulador
               <svg width="17" height="17" aria-hidden="true"><use href="#i-arrow"/></svg>
             </a>
           </header>
 
-          <div class="spec-stack">
-            <article class="spec-block">
+          <div class="spec-stack" id="spec-stack">
+            <article class="spec-block" style="--i:0">
               <div class="spec-block-head">
-                <h3>Projeto turnkey e viabilização no crédito rural</h3>
                 <span class="spec-tag">Pronamp / Cooperativas</span>
+                <span class="spec-index" aria-hidden="true">01</span>
               </div>
+              <h3>Projeto turnkey e viabilização no crédito rural</h3>
               <p>Dimensionamento focado em cargas contínuas e maximização do autoconsumo frente à Lei 14.300 (Fio B), acompanhado de memorial descritivo e dossiê técnico pronto para análise em bancos e cooperativas de crédito.</p>
               <ul class="doc-list" aria-label="Documentos entregues">
                 <li>Memorial descritivo</li>
@@ -362,19 +491,21 @@
               </ul>
             </article>
 
-            <article class="spec-block">
+            <article class="spec-block" style="--i:1">
               <div class="spec-block-head">
-                <h3>Sistema autolimpante integrado</h3>
                 <span class="spec-tag">Operação sob poeira</span>
+                <span class="spec-index" aria-hidden="true">02</span>
               </div>
+              <h3>Sistema autolimpante integrado</h3>
               <p>Lavagem automatizada por bombeamento e aspersão alimentada pela própria geração da usina. Preserva o rendimento dos módulos em áreas agrícolas com alta deposição de poeira, sem necessidade de acessos frequentes ao telhado.</p>
             </article>
 
-            <article class="spec-block">
+            <article class="spec-block" style="--i:2">
               <div class="spec-block-head">
-                <h3>Monitoramento remoto da geração</h3>
                 <span class="spec-tag">Operação on-grid</span>
+                <span class="spec-index" aria-hidden="true">03</span>
               </div>
+              <h3>Monitoramento remoto da geração</h3>
               <p>Inversores com monitoramento remoto da produção diária e mensal, permitindo identificar quedas de rendimento, falhas de string e necessidade de limpeza antes que afetem a economia na fatura.</p>
             </article>
           </div>
@@ -382,15 +513,15 @@
       </section>
 
       <!-- 03 COMPARATIVO -->
-      <section class="section" id="sec-comparativo">
+      <section class="section section-tint" id="sec-comparativo">
         <div class="container">
-          <header class="section-head">
+          <header class="section-head" data-reveal>
             <span class="kicker"><b>03</b>Análise comparativa</span>
-            <h2>AgroSol Engenharia frente a alternativas comuns no campo</h2>
+            <h2 data-split>AgroSol Engenharia frente a alternativas comuns no campo</h2>
             <p>Comparação objetiva de critérios técnicos, operacionais e financeiros em médio e longo prazo.</p>
           </header>
 
-          <div class="compare-wrap">
+          <div class="compare-wrap" id="compare-wrap" data-reveal>
             <table class="compare-table">
               <thead>
                 <tr>
@@ -401,25 +532,25 @@
                 </tr>
               </thead>
               <tbody>
-                <tr>
+                <tr style="--i:0">
                   <th scope="row">Economia na fatura (Fio B otimizado)</th>
                   <td class="col-highlight" data-label="AgroSol Engenharia"><span class="status-tag status-ok"><svg width="13" height="13" aria-hidden="true"><use href="#i-check"/></svg>Atende</span> Projeto focado em autoconsumo simultâneo</td>
                   <td data-label="Integrador solar comum"><span class="status-tag status-warn"><svg width="13" height="13" aria-hidden="true"><use href="#i-half"/></svg>Parcial</span> Foco predominante em preço inicial por kWp</td>
                   <td data-label="Gerador a diesel"><span class="status-tag status-no"><svg width="13" height="13" aria-hidden="true"><use href="#i-x"/></svg>Não atende</span> Custo contínuo elevado com combustível</td>
                 </tr>
-                <tr>
+                <tr style="--i:1">
                   <th scope="row">Controle de perdas por poeira rural</th>
                   <td class="col-highlight" data-label="AgroSol Engenharia"><span class="status-tag status-ok"><svg width="13" height="13" aria-hidden="true"><use href="#i-check"/></svg>Atende</span> Kit autolimpante alimentado pela usina</td>
                   <td data-label="Integrador solar comum"><span class="status-tag status-no"><svg width="13" height="13" aria-hidden="true"><use href="#i-x"/></svg>Não atende</span> Perda de geração ou limpeza manual em altura</td>
                   <td data-label="Gerador a diesel"><span class="status-tag status-neutral">N/A</span> Manutenção mecânica recorrente</td>
                 </tr>
-                <tr>
+                <tr style="--i:2">
                   <th scope="row">Conformidade NBR 17193:2025 e seguro rural</th>
                   <td class="col-highlight" data-label="AgroSol Engenharia"><span class="status-tag status-ok"><svg width="13" height="13" aria-hidden="true"><use href="#i-check"/></svg>Atende</span> AFCI, RSD, NBR 16690 e ART</td>
                   <td data-label="Integrador solar comum"><span class="status-tag status-warn"><svg width="13" height="13" aria-hidden="true"><use href="#i-half"/></svg>Parcial</span> Frequentemente sem adequação integral à norma</td>
                   <td data-label="Gerador a diesel"><span class="status-tag status-warn"><svg width="13" height="13" aria-hidden="true"><use href="#i-half"/></svg>Parcial</span> Risco de falha em interrupções prolongadas</td>
                 </tr>
-                <tr>
+                <tr style="--i:3">
                   <th scope="row">Viabilização em crédito rural (Pronamp)</th>
                   <td class="col-highlight" data-label="AgroSol Engenharia"><span class="status-tag status-ok"><svg width="13" height="13" aria-hidden="true"><use href="#i-check"/></svg>Atende</span> Dossiê técnico pronto para banco ou cooperativa</td>
                   <td data-label="Integrador solar comum"><span class="status-tag status-no"><svg width="13" height="13" aria-hidden="true"><use href="#i-x"/></svg>Não atende</span> Sem suporte documental estruturado</td>
@@ -431,47 +562,58 @@
         </div>
       </section>
 
-      <!-- 04 COMO FUNCIONA -->
+      <!-- 04 COMO FUNCIONA: a rolagem percorre o caminho da energia e termina à noite -->
       <section class="section on-dark section-system" id="sec-sistema">
-        <div class="container">
-          <header class="section-head">
-            <span class="kicker"><b>04</b>Como funciona</span>
-            <h2>Como a energia circula na propriedade</h2>
-            <p>Representação esquemática do fluxo de energia durante o dia e à noite. Toque em cada equipamento para ver a função dele; a quantidade de módulos acompanha a estimativa do topo da página.</p>
-          </header>
-          <div class="system-stage" id="landing-house-root"></div>
+        <div class="system-pin" id="system-pin">
+          <div class="system-sticky">
+            <div class="container system-layout">
+              <div class="system-copy">
+                <header class="section-head" data-reveal>
+                  <span class="kicker"><b>04</b>Como funciona</span>
+                  <h2 data-split>Como a energia circula na propriedade</h2>
+                  <p>Representação esquemática do fluxo de energia durante o dia e à noite. Toque em cada equipamento para ver a função dele; a quantidade de módulos acompanha a estimativa do topo da página.</p>
+                </header>
+                <ol class="system-steps" id="system-steps" aria-label="Caminho da energia"></ol>
+              </div>
+              <div class="system-stage" id="landing-house-root"></div>
+            </div>
+          </div>
         </div>
       </section>
 
       <!-- 05 FERRAMENTAS -->
       <section class="section" id="sec-ferramentas">
-        <div class="container split">
-          <header class="section-head split-intro">
+        <div class="container">
+          <header class="section-head section-head-wide" data-reveal>
             <span class="kicker"><b>05</b>Ferramentas integradas</span>
-            <h2>Ambiente de pré-dimensionamento técnico</h2>
-            <p>Utilize as ferramentas em sequência ou individualmente para estimar área de telhado, potência instalada, geração mensal com dados de satélite e retorno financeiro em 25 anos.</p>
-            <p class="split-note">Os cálculos combinam séries históricas da NASA POWER, geometria solar e análise geométrica do telhado feita no próprio navegador.</p>
+            <h2 data-split>Ambiente de pré-dimensionamento técnico</h2>
+            <div class="section-head-cols">
+              <p>Utilize as ferramentas em sequência ou individualmente para estimar área de telhado, potência instalada, geração mensal com dados de satélite e retorno financeiro em 25 anos.</p>
+              <p class="split-note">Os cálculos combinam séries históricas da NASA POWER, geometria solar e análise geométrica do telhado feita no próprio navegador.</p>
+            </div>
           </header>
 
-          <div class="tools-directory">
-            <a class="tool-row" href="#/simulador">
-              <span class="tool-row-index">01</span>
-              <div class="tool-row-body">
+          <div class="tools-grid">
+            <a class="tool-tile" href="#/simulador" data-reveal style="--i:0">
+              <div class="tool-art" data-art="roof" aria-hidden="true"></div>
+              <div class="tool-meta">
+                <span class="tool-index">01</span>
                 <h3>Simulador</h3>
                 <p>Ferramenta unificada com seleção da propriedade no mapa satélite, modelagem direta da área útil do telhado, climatologia NASA POWER, dimensionamento de módulos e diagrama de fluxo energético.</p>
                 <p class="tool-steps">Local → Fonte das medidas → Telhado → Parâmetros → Resultados</p>
+                <span class="tool-go" aria-hidden="true"><svg width="20" height="20"><use href="#i-arrow"/></svg></span>
               </div>
-              <span class="tool-row-action" aria-hidden="true"><svg width="20" height="20"><use href="#i-arrow"/></svg></span>
             </a>
 
-            <a class="tool-row" href="#/graficos">
-              <span class="tool-row-index">02</span>
-              <div class="tool-row-body">
+            <a class="tool-tile" href="#/graficos" data-reveal style="--i:1">
+              <div class="tool-art" data-art="chart" aria-hidden="true"></div>
+              <div class="tool-meta">
+                <span class="tool-index">02</span>
                 <h3>Gráficos financeiros e relatório PDF</h3>
                 <p>Comparativo mensal de consumo versus geração, curva acumulada de payback em 25 anos, estimativa de parcela Pronamp e emissão de resumo técnico em PDF.</p>
                 <p class="tool-steps">Sazonalidade → Payback → Pronamp → PDF e planilha</p>
+                <span class="tool-go" aria-hidden="true"><svg width="20" height="20"><use href="#i-arrow"/></svg></span>
               </div>
-              <span class="tool-row-action" aria-hidden="true"><svg width="20" height="20"><use href="#i-arrow"/></svg></span>
             </a>
           </div>
         </div>
@@ -480,12 +622,12 @@
       <!-- 06 NORMAS ABNT -->
       <section class="section section-tint" id="sec-normas">
         <div class="container split">
-          <header class="section-head split-intro">
+          <header class="section-head split-intro" data-reveal>
             <span class="kicker"><b>06</b>Conformidade normativa</span>
-            <h2>Segurança elétrica e documental para seguro rural e financiamento</h2>
+            <h2 data-split>Segurança elétrica e documental para seguro rural e financiamento</h2>
             <p>Memorial fechado de componentes, checklist formal de comissionamento em campo e emissão de ART por engenheiro legalmente habilitado, assegurando longevidade operacional acima de 25 anos.</p>
             <div class="norms-actions">
-              <button type="button" class="btn btn-primary" data-open-lead>
+              <button type="button" class="btn btn-primary" data-open-lead data-magnetic>
                 <svg width="17" height="17" aria-hidden="true"><use href="#i-download"/></svg>
                 Gerar resumo técnico em PDF
               </button>
@@ -494,16 +636,16 @@
           </header>
 
           <dl class="norms-list">
-            <div class="norm-item">
-              <dt><span class="norm-code">ABNT NBR 16690</span>Proteção em corrente contínua</dt>
+            <div class="norm-item" data-reveal style="--i:0">
+              <dt><span class="norm-code">ABNT NBR <b>16690</b></span>Proteção em corrente contínua</dt>
               <dd>Queda de tensão máxima de 3%, chaves seccionadoras e DPS dedicados para CC, conectores MC4 padronizados e proibição de disjuntores CA adaptados.</dd>
             </div>
-            <div class="norm-item">
-              <dt><span class="norm-code">ABNT NBR 16612</span>Cabeamento fotovoltaico</dt>
+            <div class="norm-item" data-reveal style="--i:1">
+              <dt><span class="norm-code">ABNT NBR <b>16612</b></span>Cabeamento fotovoltaico</dt>
               <dd>Cabos com dupla isolação em XLPE não halogenado, resistência UV, não propagação de chama e baixa emissão de fumaça (LSZH).</dd>
             </div>
-            <div class="norm-item">
-              <dt><span class="norm-code">ABNT NBR 17193:2025</span>Prevenção a incêndios</dt>
+            <div class="norm-item" data-reveal style="--i:2">
+              <dt><span class="norm-code">ABNT NBR <b>17193</b>:2025</span>Prevenção a incêndios</dt>
               <dd>Interrupção de arco elétrico (AFCI), desligamento rápido (RSD) para atuação segura de equipes de emergência e vãos físicos de segurança.</dd>
             </div>
           </dl>
@@ -512,13 +654,20 @@
 
       <!-- 07 ATENDIMENTO REGIONAL -->
       <section class="section on-dark section-coverage" id="sec-atendimento">
+        <div class="marquee" id="coverage-marquee" aria-hidden="true">
+          <div class="marquee-track">
+            <span>Campinas</span><span>Holambra</span><span>Circuito das Frutas</span><span>Amparo</span><span>Descalvado</span><span>São Carlos</span><span>Mogiana</span><span>Sul de Minas</span>
+            <span>Campinas</span><span>Holambra</span><span>Circuito das Frutas</span><span>Amparo</span><span>Descalvado</span><span>São Carlos</span><span>Mogiana</span><span>Sul de Minas</span>
+          </div>
+        </div>
+
         <div class="container coverage-layout">
-          <div class="coverage-copy section-head">
+          <div class="coverage-copy section-head" data-reveal>
             <span class="kicker"><b>07</b>Atendimento presencial regional</span>
-            <h2>Raio operacional de 6 horas a partir de Campinas-SP</h2>
+            <h2 data-split>Raio operacional de 6 horas a partir de Campinas-SP</h2>
             <p>Cobertura operacional no interior de São Paulo e no Sul de Minas Gerais: Holambra, Circuito das Frutas, Amparo, Descalvado, São Carlos, Mogiana e Sul de MG.</p>
           </div>
-          <figure class="coverage-radar">
+          <figure class="coverage-radar" data-reveal>
             <div id="coverage-radar"></div>
             <figcaption>Polos prioritários posicionados pela distância em linha reta a partir de Campinas.</figcaption>
           </figure>
@@ -528,49 +677,51 @@
       <!-- 08 DÚVIDAS FREQUENTES -->
       <section class="section" id="sec-faq">
         <div class="container split">
-          <header class="section-head split-intro">
+          <header class="section-head split-intro" data-reveal>
             <span class="kicker"><b>08</b>Dúvidas frequentes</span>
-            <h2>Antes de simular</h2>
+            <h2 data-split>Antes de simular</h2>
           </header>
 
           <div class="faq-list">
-            <details class="faq">
-              <summary>O que é o Fio B e por que ele muda o dimensionamento?<svg width="18" height="18" aria-hidden="true"><use href="#i-chevron"/></svg></summary>
+            <details class="faq" name="faq">
+              <summary><span>O que é o Fio B e por que ele muda o dimensionamento?</span><i aria-hidden="true"></i></summary>
               <div class="faq-body"><p>É a parcela da tarifa que remunera a rede de distribuição. Pela Lei 14.300/2022, sistemas novos pagam uma fração crescente dela sobre a energia injetada na rede (60% em 2026). A energia consumida no mesmo instante em que é gerada não passa pelo medidor e fica fora dessa cobrança. Por isso o projeto prioriza o autoconsumo simultâneo das cargas diurnas.</p></div>
             </details>
-            <details class="faq">
-              <summary>O simulador substitui a visita técnica?<svg width="18" height="18" aria-hidden="true"><use href="#i-chevron"/></svg></summary>
+            <details class="faq" name="faq">
+              <summary><span>O simulador substitui a visita técnica?</span><i aria-hidden="true"></i></summary>
               <div class="faq-body"><p>Não. Ele gera um estudo preliminar com dados de satélite, medição do telhado e projeção financeira. Os valores finais são confirmados após visita técnica presencial, no raio de até 6 horas de Campinas-SP.</p></div>
             </details>
-            <details class="faq">
-              <summary>Como funciona o kit autolimpante?<svg width="18" height="18" aria-hidden="true"><use href="#i-chevron"/></svg></summary>
+            <details class="faq" name="faq">
+              <summary><span>Como funciona o kit autolimpante?</span><i aria-hidden="true"></i></summary>
               <div class="faq-body"><p>É uma lavagem automatizada por bombeamento e aspersão, alimentada pela própria geração da usina. Preserva o rendimento dos módulos em áreas com alta deposição de poeira, sem necessidade de acessos frequentes ao telhado.</p></div>
             </details>
-            <details class="faq">
-              <summary>O que entra no dossiê para o Pronamp?<svg width="18" height="18" aria-hidden="true"><use href="#i-chevron"/></svg></summary>
+            <details class="faq" name="faq">
+              <summary><span>O que entra no dossiê para o Pronamp?</span><i aria-hidden="true"></i></summary>
               <div class="faq-body"><p>Memorial descritivo e documentação técnica estruturada para análise em bancos e cooperativas de crédito, com ART e conformidade à NBR 17193:2025. O simulador mostra a parcela estimada ao lado da economia mensal; taxa, prazo e limite dependem do Plano Safra vigente e da instituição financeira.</p></div>
             </details>
-            <details class="faq">
-              <summary>De onde vêm os dados de sol e para onde vão os meus dados?<svg width="18" height="18" aria-hidden="true"><use href="#i-chevron"/></svg></summary>
+            <details class="faq" name="faq">
+              <summary><span>De onde vêm os dados de sol e para onde vão os meus dados?</span><i aria-hidden="true"></i></summary>
               <div class="faq-body"><p>A irradiação e a temperatura vêm da climatologia de 20 anos da NASA POWER para a coordenada da propriedade; sem conexão, o cálculo usa a base regional do Atlas Solar. A simulação roda no navegador: fotos de drone e arquivos DXF não são enviados, e o rascunho fica salvo só no seu dispositivo. A coordenada escolhida é consultada na NASA POWER e no OpenStreetMap. Nome, WhatsApp e e-mail só são transmitidos quando você pede o resumo em PDF.</p></div>
             </details>
           </div>
         </div>
       </section>
 
-      <!-- CHAMADA FINAL -->
+      <!-- CHAMADA FINAL: o dia termina -->
       <section class="cta on-dark" id="sec-cta">
-        <div class="container"><div class="cta-inner">
-          <h2>Simule a usina da sua propriedade em cinco etapas.</h2>
-          <p>Local no mapa satélite, medição do telhado, consumo e parâmetros. O resultado traz payback, parcela Pronamp e resumo técnico em PDF.</p>
-          <div class="cta-actions">
-            <a href="#/simulador" class="btn btn-sun btn-lg">
-              Abrir simulador
-              <svg width="18" height="18" aria-hidden="true"><use href="#i-arrow"/></svg>
-            </a>
-            <button type="button" class="btn btn-ghost btn-lg" data-open-lead>Gerar resumo em PDF</button>
+        <div class="container cta-inner">
+          <h2 data-split>Simule a usina da sua propriedade em cinco etapas.</h2>
+          <div class="cta-row" data-reveal>
+            <p>Local no mapa satélite, medição do telhado, consumo e parâmetros. O resultado traz payback, parcela Pronamp e resumo técnico em PDF.</p>
+            <div class="cta-actions">
+              <a href="#/simulador" class="btn btn-sun btn-lg" data-magnetic>
+                Abrir simulador
+                <svg width="18" height="18" aria-hidden="true"><use href="#i-arrow"/></svg>
+              </a>
+              <button type="button" class="btn btn-ghost btn-lg" data-open-lead>Gerar resumo em PDF</button>
+            </div>
           </div>
-        </div></div>
+        </div>
       </section>
     </div>
 
@@ -1260,6 +1411,7 @@
         <button type="button" class="link-btn" data-open-lead>Resumo técnico em PDF</button>
       </nav>
     </div>
+    <div class="footer-word" aria-hidden="true"><span>AgroSol</span></div>
     <div class="container footer-base">
       <p>Estimativas preliminares: os valores finais são confirmados após visita técnica presencial.</p>
       <p>Dados climáticos: NASA POWER · Mapas: © Google, Esri, OpenStreetMap</p>
