@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Redirecionando — AgroSol Engenharia</title>
+  <meta name="robots" content="noindex" />
+  <script>
+    // Endereços antigos sem "#" (ex.: /agrosol/Solar/simulador) caem aqui no GitHub Pages.
+    // Convertemos para a rota equivalente com hash, que funciona em qualquer hospedagem estática.
+    (function () {
+      var path = window.location.pathname || '/';
+      var match = path.match(/\/(simulador|localizacao|graficos|engenharia|normas|inicio|diagnostico|sistema|atendimento|faq)\/?$/i);
+      var route = match ? '/' + match[1].toLowerCase() : '/';
+      // No GitHub Pages de projeto, o primeiro segmento do caminho é o nome do repositório (ex.: /agrosol)
+      var segments = path.split('/').filter(Boolean);
+      var isProjectPage = /\.github\.io$/i.test(window.location.hostname) && segments.length > 0 && segments[0].toLowerCase() !== 'solar';
+      var repoBase = isProjectPage ? '/' + segments[0] : '';
+      window.location.replace(repoBase + '/Solar/#' + route);
+    })();
+  </script>
+</head>
+<body>
+  <p>Redirecionando para <a href="./Solar/">AgroSol Engenharia</a>…</p>
+</body>
+</html>
